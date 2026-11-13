@@ -357,3 +357,31 @@ def decompress(
       jnp.zeros_like(values_bcast),
   )
   return jnp.moveaxis(out.reshape(*leading, num_groups * m), -1, axis)
+
+
+def unwrap_variables(array: SparseArray) -> SparseArray:
+  """Unwraps any `nnx.Variable` leaves inside `array`."""
+  return jax.tree.map(
+      lambda x: x.get_raw_value() if isinstance(x, nnx.Variable) else x,
+      array,
+      is_leaf=lambda x: isinstance(x, nnx.Variable),
+  )
+
+
+def decompress_sparse_array(array: SparseArray) -> qarray.MaybeQArray:
+  """Validates `array` and decompresses its values leaf."""
+  array = unwrap_variables(array)
+  validate_sparse_array(array)
+  values = array.values
+  dense = decompress(
+      values.qvalue if isinstance(values, qarray.QArray) else values,
+      array.indices,
+      n=array.sparsity.n,
+      m=array.sparsity.m,
+      axis=array.axis,
+  )
+  return (
+      dataclasses.replace(values, qvalue=dense)
+      if isinstance(values, qarray.QArray)
+      else dense
+  )
