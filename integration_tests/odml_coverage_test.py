@@ -482,10 +482,10 @@ class ValuePreservingPrimitivesModel(nn.Module):
   expected_ops_summary = {
       'quantize_op_count': 1,
       'dequantize_op_count': 1,
-      # Cast(f32->f16), cast(f16->f32), slice are FP.
-      'fp_op_count': 3,
-      # Dense, split, gather are INT, operate on quantized inputs and outputs.
-      'int_op_count': 3,
+      # Cast(f32->f16), cast(f16->f32) are FP.
+      'fp_op_count': 2,
+      # Slice, slice, Dense, reshape are INT.
+      'int_op_count': 4,
   }
 
 
