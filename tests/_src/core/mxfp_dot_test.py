@@ -522,6 +522,16 @@ class Mxfp4WeightDotTest(parameterized.TestCase):
     self.assertTrue(jnp.isfinite(res).all())
     np.testing.assert_array_equal(res[:, 0], 0)
 
+  def test_tiny_scale_channel_is_finite(self):
+    # _E5M2_HEADROOM / s_max overflows for this scale; w_scale / s_max must be
+    # computed first. The epilogue's s_max / _E5M2_HEADROOM is subnormal here,
+    # so this column's output flushes to 0; only finiteness is checked.
+    act, w = self._make_operands((8, 256), (256, 128))
+    w = w.replace(scale=w.scale.at[:, 0].set(2.0**-120))
+    with jax.debug_nans(True):
+      res = mxfp_dot.mxfp_dot_general(act, w, (((1,), (0,)), ((), ())))
+    self.assertTrue(jnp.isfinite(res).all())
+
   def test_fallback(self):
     act, w = self._make_operands((8, 256), (256, 128))
     dnums = (((1,), (0,)), ((), ()))
