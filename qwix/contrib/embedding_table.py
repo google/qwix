@@ -11,17 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Host quantization utilities for embedding tables."""
+"""Host quantization and SparseCore take utilities for embedding tables."""
 
 from collections.abc import Iterator
+import functools
 import math
-from typing import cast
+from typing import TypeAlias, cast
 
 import jax
+from jax import lax
 from jax import numpy as jnp
+from jax.experimental import compute_on
 import numpy as np
 from qwix._src.core import numerics
 from qwix._src.core import qarray
+from qwix._src.core import take
+
+_StaticScalar: TypeAlias = bool | int | float | complex | np.bool_ | np.number
 
 _DEFAULT_CHUNK_BYTES = 64 * 1024 * 1024
 _ABSMAX_EPSILON = np.float32(1e-7)
@@ -30,6 +36,12 @@ _INV_INT8_MAX = np.float32(1.0) / _INT8_MAX
 _UINT8_MAX = np.float32(255.0)
 _ZERO_OFFSET = np.float32(128.0)
 _MAX_ROWS = int(np.iinfo(np.int32).max)
+_ROW_GATHER_DNUMS = lax.GatherDimensionNumbers(
+    offset_dims=(1,), collapsed_slice_dims=(0,), start_index_map=(0,)
+)
+_ELEM_GATHER_DNUMS = lax.GatherDimensionNumbers(
+    offset_dims=(), collapsed_slice_dims=(0,), start_index_map=(0,)
+)
 
 
 def _parse_calibration_method(
@@ -164,6 +176,61 @@ def _iter_f32_chunks(
     yield start, end, chunk
 
 
+def _gather_arrays(
+    indices: jax.Array, *arrays: jax.Array
+) -> tuple[jax.Array, ...]:
+  """Gathers elements/rows at 1D `[M]` in-bounds `indices` from 1D/2D arrays."""
+  indices_2d = indices[:, None]
+  return tuple(
+      lax.gather(
+          arr,
+          indices_2d,
+          _ELEM_GATHER_DNUMS if arr.ndim == 1 else _ROW_GATHER_DNUMS,
+          slice_sizes=(1,) if arr.ndim == 1 else (1, arr.shape[1]),
+          mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS,
+      )
+      for arr in arrays
+  )
+
+
+@functools.cache
+def _sparsecore_gather():
+  """Returns the TPU SparseCore-annotated `_gather_arrays` callable."""
+  # JAX 0.10.1-0.11.0 exposes the decorator as compute_on2 (renamed in 0.11.1).
+  compute_on_fn = (
+      getattr(compute_on, 'compute_on2', None) or compute_on.compute_on
+  )
+  return compute_on_fn(
+      compute_type='tpu_sparsecore', out_memory_spaces=jax.memory.Space.Device
+  )(_gather_arrays)
+
+
+def _gather_axis0(
+    in_bounds: jax.Array, *arrays: jax.Array
+) -> tuple[jax.Array, ...]:
+  """Gathers rows along `axis=0` from 2D arrays, offloading `M > 1` to SC."""
+  if in_bounds.size == 1:
+    # A single-row lookup has no SparseCore benefit and avoids a TPU compiler
+    # crash on single-index SparseCore gathers.
+    idx = in_bounds.reshape(())
+    return tuple(
+        lax.dynamic_slice_in_dim(arr, idx, 1, axis=0) for arr in arrays
+    )
+  # Stage 1D `[M]` indices and 1D `[N]` operands (`[N, 1]` scales and `D == 1`
+  # tables) into the SparseCore region; 2D `[K, 1]` operands can crash the
+  # TPU compiler for large unaligned `K`.
+  operands = tuple(
+      arr.reshape((arr.shape[0],)) if arr.shape[1] == 1 else arr
+      for arr in arrays
+  )
+  return lax.platform_dependent(
+      in_bounds.reshape(-1),
+      *operands,
+      tpu=_sparsecore_gather(),
+      default=_gather_arrays,
+  )
+
+
 def quantize_table(
     table: jax.typing.ArrayLike,
     *,
@@ -289,3 +356,111 @@ def dequantize_table(
       )
     out[start:end] = np.asarray(chunk_dq, dtype=np.float32)
   return out
+
+
+def sparsecore_take(
+    table: qarray.MaybeQArray,
+    indices: jax.typing.ArrayLike,
+    *,
+    mode: str | None = None,
+    fill_value: _StaticScalar | None = None,
+) -> jax.Array:
+  """Gathers rows along `axis=0` on TPU SparseCore, dequantizing on TensorCore.
+
+  Follows `jax.numpy.take(..., axis=0)` indexing semantics while explicitly
+  staging the row gather(s) inside a `compute_on('tpu_sparsecore')` region.
+  Use this when explicit SparseCore gather offload is needed in cases where
+  XLA's automatic gather offload declines (for example, packed `int8` tables
+  kept on TensorCore by VMEM/cost heuristics, modules combining other
+  SparseCore embedding ops, or `float32` baseline tables). Negative signed
+  indices wrap by the table's row count like `jnp.take` (for example, `-1`
+  reads the last row rather than acting as padding); callers needing zero-filled
+  padding on out-of-bounds indices can pass `fill_value=0.0` (or use an in-range
+  ID with weight `0` for weighted bag sums). Requires `libtpu >= 0.0.51` on
+  SparseCore TPUs (includes vectorized 1D pad-emitter support for arbitrary
+  batch sizes). Intended for inference only; not tested with `jax.grad` and not
+  supported under `jax.vmap` on SparseCore TPUs (pass multi-dimensional
+  `indices` directly instead). On non-TPU backends or TPUs without SparseCore,
+  falls back to standard execution.
+
+  Args:
+    table: 2D `[N, D]` floating-point array or symmetric `int8` `QArray` with
+      floating-point scale of shape `(1, 1)` or `(N, 1)`.
+    indices: Integer indices of rows to gather.
+    mode: Out-of-bounds indexing mode: `None` / `'fill'`, `'clip'`, or `'wrap'`.
+      `'raise'` is unsupported.
+    fill_value: Value used for out-of-bounds indices when `mode` is `None` or
+      `'fill'`. Defaults to `NaN` if `None`. Ignored for `'clip'` and `'wrap'`.
+
+  Returns:
+    Gathered (and dequantized, for `QArray`) rows of shape
+    `(*indices.shape, D)`.
+
+  Raises:
+    NotImplementedError: If `mode == 'raise'`.
+    ValueError: If `mode`, `indices`, `fill_value`, or `table` preconditions
+      are invalid.
+  """
+  if mode == 'raise':
+    raise NotImplementedError(
+        "The 'raise' mode to sparsecore_take is not supported."
+    )
+  if mode not in (None, 'fill', 'clip', 'wrap'):
+    raise ValueError(f'Invalid mode {mode!r} for sparsecore_take.')
+
+  indices_arr = jnp.asarray(indices)
+  if indices_arr.size != 0 and not jnp.issubdtype(
+      indices_arr.dtype, jnp.integer
+  ):
+    raise ValueError(
+        f'Expected integer indices; got dtype {indices_arr.dtype}.'
+    )
+
+  if fill_value is not None and np.ndim(fill_value) != 0:
+    raise ValueError(
+        f'Expected scalar fill_value; got shape {np.shape(fill_value)}.'
+    )
+
+  if isinstance(table, qarray.QArray):
+    num_rows, dim, per_row_scale = _validate_qtable(table)
+    if indices_arr.size == 0:
+      return jnp.zeros((*indices_arr.shape, dim), dtype=table.scale.dtype)
+    in_bounds, oob = take._prepare_indices(  # pylint: disable=protected-access
+        indices_arr, num_rows, mode
+    )
+    qvalue = jnp.asarray(table.qvalue)
+    scale = jnp.asarray(table.scale)
+    if per_row_scale:
+      codes, scale_rows = _gather_axis0(in_bounds, qvalue, scale)
+      scale_rows = scale_rows.reshape((*in_bounds.shape, 1))
+    else:
+      (codes,) = _gather_axis0(in_bounds, qvalue)
+      scale_rows = scale.reshape((1,) * in_bounds.ndim + (1,))
+    # Reshape gathered codes before dequantizing so XLA keeps them in VMEM and
+    # fuses TensorCore dequantization with downstream OOB masking/reductions.
+    rows = qarray.dequantize(
+        qarray.QArray(
+            codes.reshape((*in_bounds.shape, dim)),
+            scale_rows,
+            qtype=table.qtype,
+        )
+    )
+  else:
+    arr = jnp.asarray(table)
+    num_rows, dim = _validate_table_shape(arr.shape)
+    if not numerics.should_quantize(arr.dtype):
+      raise ValueError(
+          'sparsecore_take requires a floating-point array or int8 QArray; '
+          f'got dtype {arr.dtype}.'
+      )
+    if indices_arr.size == 0:
+      return jnp.zeros((*indices_arr.shape, dim), dtype=arr.dtype)
+    in_bounds, oob = take._prepare_indices(  # pylint: disable=protected-access
+        indices_arr, num_rows, mode
+    )
+    (rows,) = _gather_axis0(in_bounds, arr)
+    rows = rows.reshape((*in_bounds.shape, dim))
+
+  return take._apply_fill_value(  # pylint: disable=protected-access
+      rows, oob, axis_idx=0, ndim=2, fill_value=fill_value
+  )
