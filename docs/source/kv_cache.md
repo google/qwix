@@ -127,10 +127,11 @@ attn_logits = qwix.einsum('btkgd,bskd->bkgts', q_step, k_cached)
 ## Choosing Precision and Granularity
 
 *   **Precision (`qtype`)**:
-    *   `jnp.int8`: Recommended default across all TPU generations and GPUs.
-        Cuts KV cache memory by ~2x with high numerical fidelity—speeding up
-        bandwidth-bound decoding (such as on TPU v5e and v6e) while matching or
-        beating `bfloat16` step latency on higher-bandwidth `TPU7x`.
+    *   `jnp.int8`: Recommended general-purpose default. Cuts KV cache memory
+        by ~2x with high numerical fidelity—speeding up bandwidth-bound
+        decoding (such as on TPU v5e and v6e) and unlocking larger batch sizes
+        or longer contexts on higher-bandwidth accelerators (such as `TPU7x` and
+        NVIDIA GPUs).
     *   `jnp.float8_e4m3fn`: Cuts KV cache memory by ~2x while providing wider
         floating-point dynamic range for outlier-heavy K/V distributions. Works
         best on hardware with native FP8 conversion support (such as `TPU7x` and
@@ -167,9 +168,9 @@ different axes of the cached tensor `[B, S, K, D]` (with scale `[B, S, K, 1]`):
     into the attention weights `(P * V.scale) @ V.qvalue` (**scale folding**)
     before the matmul.
 
-Both paths stream compact low-bit `qvalue` buffers directly from HBM without
-materializing dequantized intermediate caches, allowing XLA to fuse decoding
-end-to-end on TPU and GPU.
+Both paths avoid eager cache dequantization in HBM for `int8`, `fp8`, and
+`int4` on TPU (and for `int8` and `fp8` on GPU), allowing XLA to fuse decoding
+end-to-end.
 
 ## Case Study: MaxText
 
@@ -197,11 +198,21 @@ ownership or prefill kernels:
     [Integration Tips](kv_cache.md#kv-cache-integration-tips) below for scoping
     model-wide quantization rules).
 
-Benchmarked in MaxText on single-chip TPU v5e (`head_dim=128`, `kv_heads=8`,
-context length `2048`, per-token scaling across heads), Qwix KV cache
-quantization speeds up the autoregressive decode step by **1.5x-1.6x** with
-`int8`/`fp8` and **2.0x-2.2x** with `int4` at batch sizes 32-64, while reducing
-KV cache HBM footprint by 2x-4x.
+Benchmarked on single-chip MaxText AOT autoregressive decoding (context length
+`2048`, batch sizes `32`-`64`, per-token scaling across heads, `bfloat16`
+weights), Qwix cuts decode-state HBM footprint by **~2x** (`int8`/`fp8`) and
+**~3.9x** (`int4`) without custom Pallas kernels. On TPU v5e and v6e,
+end-to-end decode speedups scale with the KV cache's share of total HBM
+traffic—from **1.19x** (`int8`) and **1.35x** (`int4`) on full-depth Llama-3-8B
+(v6e, batch 32) to **1.52x-1.65x** (`int8`) and **2.30x-2.44x** (`int4`) on
+KV-dominated full-depth Qwen3-0.6B (v5e)—while allowing larger configurations
+(such as full-depth Llama-3-8B on v6e or Qwen3-1.7B on v5e at batch 64) to fit
+in HBM where a `bfloat16` cache runs out of memory. Across both chips, `int8`
+consistently matches or outperforms `fp8`. On `TPU7x` (with higher HBM3e
+bandwidth), the same full-depth configurations still deliver **1.03x-1.21x**
+decode speedups alongside **~2x-3.9x** KV memory savings, with `fp8`
+consistently outperforming `int8` (**1.09x-1.20x** vs. **1.03x-1.08x**) thanks
+to native FP8 conversion support.
 
 (kv-cache-integration-tips)=
 
