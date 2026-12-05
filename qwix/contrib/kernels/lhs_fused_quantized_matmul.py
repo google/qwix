@@ -54,9 +54,7 @@ def lhs_fused_qmm_kernel(
     x_hbm: jax.Ref,
     y_hbm: jax.Ref,
     sy_hbm: jax.Ref,
-    o_hbm: jax.Ref,
-    accum_vmem: jax.Ref,
-    *,
+    *rest: jax.Ref,
     bm: int,
     bk: int,
     bn: int,
@@ -69,14 +67,23 @@ def lhs_fused_qmm_kernel(
     x_hbm: Reference to the LHS input array in hbm (m, k)
     y_hbm: Reference to the RHS input array in hbm (k, n)
     sy_hbm: Reference to the RHS scale array in hbm (sk_global, sn_global)
-    o_hbm: Reference to the output array in hbm (bm, bn)
-    accum_vmem: Scratch reference to the accumulation buffer in vmem (bm, bn)
+    *rest: Optional precomputed LHS scale array in hbm (sm_global, padded_sk),
+      followed by output array in hbm (m, n) and accumulation buffer in vmem
+      (bm, bn).
     bm: blockspec for the m dimension
     bk: blockspec for the k dimension
     bn: blockspec for the n dimension
     sm_global: Scale shape for the m dimension
     quantize_tile_fn: Function to quantize a tile of LHS values.
   """
+  if len(rest) == 2:
+    sx_hbm = None
+    o_hbm, accum_vmem = rest
+  elif len(rest) == 3:
+    sx_hbm, o_hbm, accum_vmem = rest
+  else:
+    raise ValueError(f"Expected 2 or 3 trailing refs, got {len(rest)}.")
+
   sk_global, sn_global = sy_hbm.shape
   qtype = y_hbm.dtype
   reduction_dtype = jnp.int32
@@ -91,12 +98,23 @@ def lhs_fused_qmm_kernel(
   sk = pl.cdiv(sk_global, grid[2])
   sn = pl.cdiv(sn_global, grid[1])
 
+  blocks_per_sm = grid[0] // sm_global if sm_global < grid[0] else 1
+  blocks_per_sn = grid[1] // sn_global if sn_global < grid[1] else 1
+  blocks_per_sk = grid[2] // sk_global if sk_global < grid[2] else 1
+
   # Blockspecs for the kernel
   x_spec = pl.BlockSpec((bm, bk), lambda a, b, c: (a, c))
   y_spec = pl.BlockSpec((bk, bn), lambda a, b, c: (c, b))
-  sy_spec = pl.BlockSpec(
-      (sk, sn_global), lambda a, b, c: (c, 0), memory_space=pltpu.SMEM
-  )
+  if sk_global < grid[2]:
+    sy_spec = pl.BlockSpec(
+        (sk_global, sn_global),
+        lambda a, b, c: (0, 0),
+        memory_space=pltpu.SMEM,
+    )
+  else:
+    sy_spec = pl.BlockSpec(
+        (sk, sn_global), lambda a, b, c: (c, 0), memory_space=pltpu.SMEM
+    )
   o_spec = pl.BlockSpec((bm, bn), lambda a, b, c: (a, b))
 
   # Tile sizes corresponding to scale entries
@@ -110,15 +128,32 @@ def lhs_fused_qmm_kernel(
   m_sub_iters = bm // m_subtile_iter_size
   assert bm % m_subtile_iter_size == 0
 
+  def _quantize_tile(x, sx_vmem, kind, mloop, kloop):
+    if sx_vmem is not None:
+      sx = sx_vmem[mloop, (kind // blocks_per_sk) * sk + kloop]
+      return jnp.rint(x / sx).astype(qtype), sx
+    return quantize_tile_fn(x, quantize_tile_fn_axis, qtype)
+
+  def _sy_k_idx(kind, kloop):
+    return kind // blocks_per_sk if sk_global < grid[2] else kloop
+
+  def _unpack_body_refs(body_rest):
+    if len(body_rest) == 1:
+      return None, body_rest[0]
+    if len(body_rest) == 2:
+      return body_rest[0], body_rest[1]
+    raise ValueError(f"Expected 1 or 2 trailing refs, got {len(body_rest)}.")
+
   def kernel_body_single_k(
       step: pltpu.PipelineStep,
       x_vmem: jax.Ref,
       y_vmem: jax.Ref,
       sy_vmem: jax.Ref,
-      o_vmem: jax.Ref,
+      *body_rest: jax.Ref,
   ):
     """Quantize then matmul when bk == k."""
-    nind = step.index[1]
+    sx_vmem, o_vmem = _unpack_body_refs(body_rest)
+    nind, kind = step.index[1], step.index[2]
 
     # Quantize
     all_xq, all_sx = dict(), dict()
@@ -127,7 +162,7 @@ def lhs_fused_qmm_kernel(
       for kloop in range(sk):
         data_k_slc = pl.Slice(kloop * k_tile_size, k_tile_size)
         x = x_vmem[data_m_slc, data_k_slc]
-        xq, sx = quantize_tile_fn(x, quantize_tile_fn_axis, qtype)
+        xq, sx = _quantize_tile(x, sx_vmem, kind, mloop, kloop)
         all_xq[(mloop, kloop)] = xq
         all_sx[(mloop, kloop)] = sx
 
@@ -146,7 +181,9 @@ def lhs_fused_qmm_kernel(
           sx = all_sx[(mloop, kloop)]
           y = y_vmem[data_k_slc, data_n_slc]
           xy = jnp.matmul(xq, y, preferred_element_type=reduction_dtype)
-          sy = sy_vmem[kloop, nind * sn + nloop]
+          sy = sy_vmem[
+              _sy_k_idx(kind, kloop), (nind // blocks_per_sn) * sn + nloop
+          ]
           xys = xy * (sx * sy)
           res += xys
 
@@ -158,9 +195,10 @@ def lhs_fused_qmm_kernel(
       x_vmem: jax.Ref,
       y_vmem: jax.Ref,
       sy_vmem: jax.Ref,
-      o_vmem: jax.Ref,
+      *body_rest: jax.Ref,
   ):
     """Quantize then matmul when bk != k."""
+    sx_vmem, o_vmem = _unpack_body_refs(body_rest)
     nind, kind = step.index[1], step.index[2]
 
     @pl.when(kind == 0)
@@ -172,7 +210,7 @@ def lhs_fused_qmm_kernel(
         for kloop in range(sk):
           data_k_slc = pl.Slice(kloop * k_tile_size, k_tile_size)
           x = x_vmem[data_m_slc, data_k_slc]
-          xq, sx = quantize_tile_fn(x, quantize_tile_fn_axis, qtype)
+          xq, sx = _quantize_tile(x, sx_vmem, kind, mloop, kloop)
           all_xq[(mloop, kloop)] = xq
           all_sx[(mloop, kloop)] = sx
 
@@ -189,7 +227,9 @@ def lhs_fused_qmm_kernel(
             sx = all_sx[(mloop, kloop)]
             y = y_vmem[data_k_slc, data_n_slc]
             xy = jnp.matmul(xq, y, preferred_element_type=reduction_dtype)
-            sy = sy_vmem[kloop, nind * sn + nloop]
+            sy = sy_vmem[
+                _sy_k_idx(kind, kloop), (nind // blocks_per_sn) * sn + nloop
+            ]
             xys = xy * (sx * sy)
             if kloop == 0:
               res = xys
@@ -206,7 +246,7 @@ def lhs_fused_qmm_kernel(
         for kloop in range(sk):
           data_k_slc = pl.Slice(kloop * k_tile_size, k_tile_size)
           x = x_vmem[data_m_slc, data_k_slc]
-          xq, sx = quantize_tile_fn(x, quantize_tile_fn_axis, qtype)
+          xq, sx = _quantize_tile(x, sx_vmem, kind, mloop, kloop)
           all_xq[(mloop, kloop)] = xq
           all_sx[(mloop, kloop)] = sx
 
@@ -223,7 +263,9 @@ def lhs_fused_qmm_kernel(
             sx = all_sx[(mloop, kloop)]
             y = y_vmem[data_k_slc, data_n_slc]
             xy = jnp.matmul(xq, y, preferred_element_type=reduction_dtype)
-            sy = sy_vmem[kloop, nind * sn + nloop]
+            sy = sy_vmem[
+                _sy_k_idx(kind, kloop), (nind // blocks_per_sn) * sn + nloop
+            ]
             xys = xy * (sx * sy)
             res += xys
           accum_vmem[data_m_slc, data_n_slc] = res
@@ -238,7 +280,7 @@ def lhs_fused_qmm_kernel(
         for kloop in range(sk):
           data_k_slc = pl.Slice(kloop * k_tile_size, k_tile_size)
           x = x_vmem[data_m_slc, data_k_slc]
-          xq, sx = quantize_tile_fn(x, quantize_tile_fn_axis, qtype)
+          xq, sx = _quantize_tile(x, sx_vmem, kind, mloop, kloop)
           all_xq[(mloop, kloop)] = xq
           all_sx[(mloop, kloop)] = sx
 
@@ -255,23 +297,37 @@ def lhs_fused_qmm_kernel(
             sx = all_sx[(mloop, kloop)]
             y = y_vmem[data_k_slc, data_n_slc]
             xy = jnp.matmul(xq, y, preferred_element_type=reduction_dtype)
-            sy = sy_vmem[kloop, nind * sn + nloop]
+            sy = sy_vmem[
+                _sy_k_idx(kind, kloop), (nind // blocks_per_sn) * sn + nloop
+            ]
             xys = xy * (sx * sy)
             res += xys
           o_vmem[data_m_slc, data_n_slc] = res.astype(o_vmem.dtype)
 
   kernel_body = kernel_body_multiple_k if grid[2] > 1 else kernel_body_single_k
 
+  in_specs = [x_spec, y_spec, sy_spec]
+  in_refs = [x_hbm, y_hbm, sy_hbm]
+  if sx_hbm is not None:
+    in_specs.append(
+        pl.BlockSpec(
+            (sm, sx_hbm.shape[1]),
+            lambda a, b, c: (a // blocks_per_sm, 0),
+            memory_space=pltpu.SMEM,
+        )
+    )
+    in_refs.append(sx_hbm)
+
   # Call the kernel.
   pltpu.emit_pipeline(
       kernel_body,
       grid=grid,
-      in_specs=[x_spec, y_spec, sy_spec],
+      in_specs=in_specs,
       out_specs=o_spec,
       core_axis_name=_CORE_AXIS_NAME,
       dimension_semantics=(pltpu.PARALLEL, pltpu.ARBITRARY, pltpu.ARBITRARY),
       _explicit_indices=True,
-  )(x_hbm, y_hbm, sy_hbm, o_hbm)
+  )(*in_refs, o_hbm)
 
 
 def lhs_fused_quantized_matmul(
@@ -290,27 +346,84 @@ def lhs_fused_quantized_matmul(
 
   This function implements a fused quantized matmul operation. The left hand
   side quantization is fused with the matmul operation to improve
-  performance.
+  performance. When an LHS scale tile spans multiple grid blocks
+  (`sm < m // bm` or `sk < k // bk`), LHS scales are precomputed outside the
+  kernel, so scale reduction is not fused in those configurations.
 
   Args:
-    x: LHS input array (m, k) (not quantized)
-    y: RHS input array (k, n) (pre-quantized)
-    sy: RHS scale array (sk, sn)
-    bm: blockspec for the m dimension
-    bk: blockspec for the k dimension
-    bn: blockspec for the n dimension
-    sm: Scale shape for the m dimension
-    accum_dtype: The dtype of the accumulation buffer
-    quantize_tile_fn: Function to quantize a tile of LHS values.
+    x: LHS input array (m, k) (not quantized).
+    y: RHS input array (k, n) (pre-quantized).
+    sy: RHS scale array (sk, sn). `sk` and `sn` must divide `(k, n)` and must
+      divide or be divisible by `(k // bk, n // bn)`.
+    bm: Block size for the m dimension; must divide `m`.
+    bk: Block size for the k dimension; must divide `k`.
+    bn: Block size for the n dimension; must divide `n`.
+    sm: Scale shape for the m dimension; must divide `m` and must divide or be
+      divisible by `m // bm`. Per-row quantization (`sm == m`) requires `sk >= k
+      // bk`.
+    accum_dtype: The dtype of the accumulation buffer.
+    quantize_tile_fn: Function to quantize a tile of LHS values. Custom
+      `quantize_tile_fn` is not supported when a scale tile spans multiple
+      kernel blocks (`sm < m // bm` or `sk < k // bk`).
 
   Returns:
-    The output array (m, n)
+    The output array (m, n).
   """
+  m, k = x.shape
+  _, n = y.shape
+  sk_global, sn_global = sy.shape
+  grid_m, grid_n, grid_k = pl.cdiv(m, bm), pl.cdiv(n, bn), pl.cdiv(k, bk)
+  if m % bm != 0 or n % bn != 0 or k % bk != 0:
+    raise ValueError(
+        f"Block sizes ({bm=}, {bn=}, {bk=}) must divide matrix shape"
+        f" ({m=}, {n=}, {k=})."
+    )
+  if m % sm != 0 or k % sk_global != 0 or n % sn_global != 0:
+    raise ValueError(
+        f"Scale shapes ({sm=}, {sk_global=}, {sn_global=}) must divide"
+        f" matrix shape ({m=}, {k=}, {n=})."
+    )
+  if (sm < grid_m and grid_m % sm != 0) or (sm >= grid_m and sm % grid_m != 0):
+    raise ValueError(f"{sm=} must divide or be divisible by {grid_m=}.")
+  if (sk_global < grid_k and grid_k % sk_global != 0) or (
+      sk_global >= grid_k and sk_global % grid_k != 0
+  ):
+    raise ValueError(f"{sk_global=} must divide or be divisible by {grid_k=}.")
+  if (sn_global < grid_n and grid_n % sn_global != 0) or (
+      sn_global >= grid_n and sn_global % grid_n != 0
+  ):
+    raise ValueError(f"{sn_global=} must divide or be divisible by {grid_n=}.")
+
+  args: tuple[jax.Array, ...] = (x, y, sy)
+  if sm < grid_m or sk_global < grid_k:
+    if sm == m:
+      raise ValueError("Per-row quantization (sm == m) requires sk >= k // bk.")
+    if quantize_tile_fn is not quantize_a_tile:
+      raise ValueError(
+          "Custom quantize_tile_fn is not supported when a scale tile spans"
+          " multiple kernel blocks."
+      )
+    # Precompute LHS scales when a scale tile spans multiple grid blocks so
+    # every block in the tile quantizes against the shared global scale. Pad the
+    # minor axis to 8 float32 elements (256 bits) so dynamic HBM-to-SMEM row
+    # slices satisfy Mosaic alignment requirements.
+    sx = (
+        jnp.max(
+            jnp.abs(x.reshape(sm, m // sm, sk_global, k // sk_global)),
+            axis=(1, 3),
+        )
+        / (jnp.iinfo(y.dtype).max + 0.5)
+    ).astype(jnp.float32)
+    pad_k = (-sk_global) % 8
+    if pad_k:
+      sx = jnp.pad(sx, ((0, 0), (0, pad_k)))
+    args = (x, y, sy, sx)
+
   # Create the tensor core mesh
   tc_mesh = pltpu.TensorCoreMesh(axis_name=_CORE_AXIS_NAME)
 
   # Create the output type
-  out_type = jax.core.ShapedArray((x.shape[0], y.shape[1]), x.dtype)
+  out_type = jax.core.ShapedArray((m, n), x.dtype)
 
   # Create the kernel with kwargs
   kernel = functools.partial(
@@ -330,4 +443,4 @@ def lhs_fused_quantized_matmul(
       out_type=out_type,
       mesh=tc_mesh,
       scratch_types=[accum_buffer],
-  )(x, y, sy)
+  )(*args)

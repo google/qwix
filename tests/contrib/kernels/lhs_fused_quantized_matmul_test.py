@@ -50,6 +50,8 @@ class LHSFusedQuantizedMatmulTest(parameterized.TestCase):
       (1024, 1024, 1024, 8, 8, 8, 256, 512, 1024, jnp.float32),
       (128, 128, 128, 1, 1, 1, 128, 128, 128, jnp.float32),
       (256, 256, 256, 1, 1, 1, 256, 256, 256, jnp.float32),
+      (512, 512, 256, 2, 2, 1, 128, 256, 128, jnp.float32),
+      (256, 512, 128, 4, 1, 1, 128, 256, 128, jnp.float32),
   )
   def test_kernel_dot_general(self, m, k, n, sm, sk, sn, bm, bk, bn, dtype):
     key1, key2 = jax.random.split(jax.random.key(0))
@@ -70,6 +72,61 @@ class LHSFusedQuantizedMatmulTest(parameterized.TestCase):
 
     qwix_answer = LHSFusedQuantizedMatmulTest.jax_answer(
         lhs, rhs[0], rhs[1], sm=sm
+    )
+    np.testing.assert_allclose(kernel_answer, qwix_answer, rtol=1e-2, atol=1e-2)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="across_m_blocks",
+          seed=28,
+          m=256,
+          k=256,
+          n=128,
+          sm=1,
+          sk=2,
+          skew_axis=0,
+          split_idx=128,
+      ),
+      dict(
+          testcase_name="across_k_blocks",
+          seed=29,
+          m=256,
+          k=512,
+          n=128,
+          sm=4,
+          sk=1,
+          skew_axis=1,
+          split_idx=256,
+      ),
+  )
+  def test_global_lhs_scale_across_blocks(
+      self,
+      seed: int,
+      m: int,
+      k: int,
+      n: int,
+      sm: int,
+      sk: int,
+      skew_axis: int,
+      split_idx: int,
+  ):
+    key1, key2, key3 = jax.random.split(jax.random.key(seed), 3)
+    lhs = jax.random.normal(key1, (m, k), dtype=jnp.float32)
+    if skew_axis == 0:
+      lhs = lhs.at[:split_idx].multiply(10.0).at[split_idx:].multiply(0.01)
+    else:
+      lhs = (
+          lhs.at[:, :split_idx].multiply(10.0).at[:, split_idx:].multiply(0.01)
+      )
+    rhs = jax.random.randint(key2, (k, n), -127, 128, dtype=jnp.int8)
+    rhs_scale = jax.random.uniform(
+        key3, (sk, 1), dtype=jnp.float32, minval=0.001, maxval=0.01
+    )
+    kernel_answer = lfqmm.lhs_fused_quantized_matmul(
+        lhs, rhs, rhs_scale, bm=128, bk=256, bn=128, sm=sm
+    )
+    qwix_answer = LHSFusedQuantizedMatmulTest.jax_answer(
+        lhs, rhs, rhs_scale, sm=sm
     )
     np.testing.assert_allclose(kernel_answer, qwix_answer, rtol=1e-2, atol=1e-2)
 
