@@ -22,6 +22,15 @@ from qwix._src.providers import ptq
 from qwix.contrib import awq
 
 
+# The ops that AwqInferenceProvider intercepts, called on (x, w).
+_OPS = {
+    'dot_general': lambda x, w, **o: jax.lax.dot_general(
+        x, w, (((1,), (0,)), ((), ())), **o
+    ),
+    'einsum': lambda x, w, **o: jnp.einsum('ab,bc->ac', x, w, **o),
+}
+
+
 class AwqTest(parameterized.TestCase):
 
   def test_dense_model_linen(self):
@@ -495,14 +504,15 @@ class AwqTest(parameterized.TestCase):
     mae = lambda x, y: jnp.mean(jnp.abs(x - y))
     self.assertLessEqual(mae(fp_y, awq_y), mae(fp_y, ptq_y))
 
-  def test_dot_general_passes_options_through(self):
+  @parameterized.parameters(*_OPS)
+  def test_op_passes_options_through(self, op):
     """Options unknown to Qwix, e.g. from a newer JAX, reach JAX unchanged."""
 
     class Module(nn.Module):
 
       @nn.compact
       def __call__(self, x, y, **options):
-        return jax.lax.dot_general(x, y, (((1,), (0,)), ((), ())), **options)
+        return _OPS[op](x, y, **options)
 
     mod = Module()
     x = jnp.ones((2, 3), dtype=jnp.float32)
@@ -515,13 +525,14 @@ class AwqTest(parameterized.TestCase):
       awq_mod.apply({}, x, y, new_option='x')
     self.assertEqual(str(awq_error.exception), str(jax_error.exception))
 
-  def test_quantized_dot_general_options(self):
+  @parameterized.parameters(*_OPS)
+  def test_quantized_op_options(self, op):
     class Model(nn.Module):
 
       @nn.compact
       def __call__(self, x, **options):
         w = self.param('kernel', nn.initializers.ones, (4, 8), jnp.float32)
-        return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), **options)
+        return _OPS[op](x, w, **options)
 
     model = Model()
     x = jnp.ones((2, 4), dtype=jnp.float32)

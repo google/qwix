@@ -256,6 +256,72 @@ class LoraTest(parameterized.TestCase):
       with self.assertRaisesRegex(NotImplementedError, "reduction_order"):
         mod.init(jax.random.key(0), x, reduction_order="linear")
 
+  def test_lora_einsum_options_on_weight(self):
+    class Einsum(nnx.Module):
+
+      def __init__(self):
+        self.w = nnx.Param(jnp.ones((3, 4), dtype=jnp.float32))
+
+      def __call__(self, x, **options):
+        return jnp.einsum("ab,bc->ac", x, self.w.value, **options)
+
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    lora_module = lora.apply_lora_to_model(
+        Einsum(), lora.LoraProvider(rank=2, alpha=1.0), x
+    )
+    jax_einsum = jnp.einsum
+
+    def einsum(*args, new_option=None, **kwargs):
+      del new_option  # JAX does not have it.
+      return jax_einsum(*args, **kwargs)
+
+    with mock.patch.object(jnp, "einsum", side_effect=einsum) as mock_einsum:
+      self.assertEqual(lora_module(x, new_option="x").shape, (2, 4))
+      # Both the base einsum and the einsum of the LoRA delta pass the option
+      # on to JAX.
+      self.assertEqual(
+          ["new_option" in c.kwargs for c in mock_einsum.call_args_list],
+          [True, True],
+      )
+
+  def test_lora_conv_general_dilated_options_on_weight(self):
+    class Module(nn.Module):
+      provider: lora.LoraProvider
+
+      @nn.compact
+      def __call__(self, x, **options):
+        w = self.param("w", nn.initializers.ones, (2, 3, 4))
+        return self.provider.conv_general_dilated(
+            x,
+            w,
+            (1,),
+            "SAME",
+            dimension_numbers=("NWC", "WIO", "NWC"),
+            **options,
+        )
+
+    mod = Module(lora.LoraProvider(rank=2, alpha=1.0))
+    x = jnp.ones((1, 4, 3), dtype=jnp.float32)
+    jax_conv = jax.lax.conv_general_dilated
+
+    def conv(*args, new_option=None, reduction_order=None, **kwargs):
+      del new_option, reduction_order  # JAX does not have them.
+      return jax_conv(*args, **kwargs)
+
+    with mock.patch.object(
+        jax.lax, "conv_general_dilated", side_effect=conv
+    ) as mock_conv:
+      y, _ = mod.init_with_output(jax.random.key(0), x, new_option="x")
+      self.assertEqual(y.shape, (1, 4, 4))
+      # Only the base convolution passes the option on to JAX: the convolution
+      # of the LoRA delta ignores it.
+      self.assertEqual(
+          ["new_option" in c.kwargs for c in mock_conv.call_args_list],
+          [True, False],
+      )
+      with self.assertRaisesRegex(NotImplementedError, "reduction_order"):
+        mod.init(jax.random.key(0), x, reduction_order="linear")
+
   @parameterized.parameters(0.0, 1.0)
   def test_lora_einsum_nnx(self, dropout_rate):
     """Test LoRA on nnx.Einsum module."""
