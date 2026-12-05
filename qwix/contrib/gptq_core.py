@@ -100,12 +100,16 @@ def quantize_weight(
   _, columns = W.shape
   assert H.shape == (columns, columns)
 
-  # Run the algorithm in float32: the error-compensation buffers below are
-  # created with W's dtype, and writing float32 updates into bfloat16 refs
-  # fails. The scale is cast back to W's dtype at the end.
+  # Run the algorithm in at least float32. The buffers below (Q, Losses, W1,
+  # Err1, Losses1) follow the working dtype, and with bfloat16 weights the
+  # float32 updates computed from H could not be written into them. W and H
+  # are only upcast (a float64 input stays float64). Each scale is rounded to
+  # W's original dtype as soon as it is found, so the error compensation sees
+  # the scale that is returned. Losses stays in the working dtype.
   orig_dtype = W.dtype
-  W = W.astype(jnp.float32)
-  H = H.astype(jnp.float32)
+  work_dtype = jnp.promote_types(jnp.promote_types(W.dtype, H.dtype), jnp.float32)
+  W = W.astype(work_dtype)
+  H = H.astype(work_dtype)
 
   # Defaults to quantizing all columns in one group; per-channel.
   groupsize = how.tiled_axes.get(1, columns)
@@ -161,6 +165,7 @@ def quantize_weight(
         scale, zero_point = find_params(
             W[:, (i1 + i) : (i1 + i + groupsize)], how
         )
+        scale = scale.astype(orig_dtype).astype(work_dtype)
         scales.append(scale.squeeze(1))
         zero_points.append(zero_point and zero_point.squeeze(1))
 

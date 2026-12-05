@@ -99,12 +99,16 @@ class GptqCoreTest(parameterized.TestCase):
 
     self.assertEqual(w_bf16.scale.dtype, jnp.bfloat16)
     self.assertEqual(w_bf16.qvalue.shape, (64, 128))
-    # Same algorithm in float32, so the dequantized weights stay close.
-    diff = jnp.abs(
-        qarray.dequantize(w_bf16).astype(jnp.float32)
-        - qarray.dequantize(w_f32).astype(jnp.float32)
-    )
-    self.assertLess(float(jnp.mean(diff)), 1e-2)
+
+    # The bfloat16 path keeps GPTQ's gain: its output loss is close to the
+    # float32 path and clearly below round-to-nearest.
+    w_rtn = qarray.quantize(w, how)
+    loss = lambda q: float(jnp.sum(
+        (w @ x - qarray.dequantize(q).astype(jnp.float32) @ x) ** 2))
+    loss_bf16, loss_f32, loss_rtn = loss(w_bf16), loss(w_f32), loss(w_rtn)
+    logging.info("bf16=%f f32=%f rtn=%f", loss_bf16, loss_f32, loss_rtn)
+    self.assertLess(loss_bf16, 0.9 * loss_rtn)
+    self.assertLess(abs(loss_bf16 - loss_f32), 0.05 * loss_f32)
 
   def test_quantize_weight_defaults_to_per_channel(self):
     """Test GPTQ produces valid QArray when columns isn't divisible by rows."""
