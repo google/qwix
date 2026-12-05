@@ -115,6 +115,7 @@ class QtProvider(qconfig.QuantizationProvider):
       preferred_element_type: jax.typing.DTypeLike | None = None,
       _dot_general: Callable[..., jax.Array] = jax.lax.dot_general,  # pylint: disable=invalid-name
       out_sharding=None,
+      **kwargs: Any,
   ) -> jax.Array:
     """QT einsum."""
     rule, op_id = self._get_current_rule_and_op_id('einsum')
@@ -126,7 +127,9 @@ class QtProvider(qconfig.QuantizationProvider):
           preferred_element_type=preferred_element_type,
           _dot_general=_dot_general,
           out_sharding=out_sharding,
+          **kwargs,
       )
+    qconfig.check_unsupported_options('Quantized einsum', kwargs)
     if len(operands) != 2:
       # TODO(jiwonshin): Support N-ary einsum if there is a need in the future.
       raise ValueError(
@@ -141,9 +144,13 @@ class QtProvider(qconfig.QuantizationProvider):
         dimension_numbers,
         precision,
         preferred_element_type,
+        *,
+        out_sharding=None,
         **kwargs,
     ):
-      del precision
+      # The einsum options were checked above and are not passed to jnp.einsum
+      # below, so kwargs only holds options that jnp.einsum computes itself.
+      del precision, kwargs
       return dot_general_qt.dot_general_qt(
           lhs,
           rhs,
@@ -152,7 +159,7 @@ class QtProvider(qconfig.QuantizationProvider):
           # from the einsum call.
           self._create_dot_general_qt_config(rule, op_id, lhs, rhs),  # pyrefly: ignore[bad-argument-type]
           preferred_element_type=preferred_element_type,
-          out_sharding=kwargs.get('out_sharding'),
+          out_sharding=out_sharding,
       )
 
     if (
@@ -188,6 +195,7 @@ class QtProvider(qconfig.QuantizationProvider):
       precision: jax.lax.PrecisionLike = None,
       preferred_element_type: jax.typing.DTypeLike | None = None,
       out_sharding=None,
+      **kwargs: Any,
   ) -> jax.Array:
     """QT conv_general_dilated."""
     rule, op_id = self._get_current_rule_and_op_id('conv_general_dilated')
@@ -205,7 +213,9 @@ class QtProvider(qconfig.QuantizationProvider):
           precision=precision,
           preferred_element_type=preferred_element_type,
           out_sharding=out_sharding,
+          **kwargs,
       )
+    qconfig.check_unsupported_options('Quantized conv_general_dilated', kwargs)
     if rule.tile_size:
       mod_path = (
           '/'.join(map(str, flax_util.get_current_module_path())) or '<root>'
@@ -239,10 +249,15 @@ class QtProvider(qconfig.QuantizationProvider):
       precision: jax.lax.PrecisionLike = None,
       preferred_element_type: jax.typing.DTypeLike | None = None,
       group_offset: jax.Array | None = None,
+      out_sharding=None,
+      **kwargs: Any,
   ) -> jax.Array:
     """QT ragged_dot."""
     rule, _ = self._get_current_rule_and_op_id('ragged_dot')
     if rule is None or rule.weight_qtype is None:
+      # Pass out_sharding only if set, so JAX versions without it still work.
+      if out_sharding is not None:
+        kwargs['out_sharding'] = out_sharding
       return jax.lax.ragged_dot(
           lhs,
           rhs,
@@ -250,7 +265,15 @@ class QtProvider(qconfig.QuantizationProvider):
           precision=precision,
           preferred_element_type=preferred_element_type,
           group_offset=group_offset,
+          **kwargs,
       )
+    # Unlike precision, out_sharding can't be ignored: the caller would get a
+    # different output sharding than requested, as ragged_dot_qt can't apply it.
+    if out_sharding is not None:
+      raise NotImplementedError(
+          'Quantized ragged_dot does not support out_sharding.'
+      )
+    qconfig.check_unsupported_options('Quantized ragged_dot', kwargs)
     config = self._create_ragged_dot_qt_config(rule)
     return ragged_dot_qt.ragged_dot_qt(
         lhs,

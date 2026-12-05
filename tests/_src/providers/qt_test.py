@@ -31,6 +31,53 @@ from qwix._src.utils import flax_util
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
 
 
+# The ops that QtProvider intercepts: (module of the JAX function, a call of the
+# op on an activation x and a weight w, shape of x, shape of w).
+_INTERCEPTED_OPS = {
+    "dot_general": (
+        jax.lax,
+        lambda op, x, w, **o: op(x, w, (((1,), (0,)), ((), ())), **o),
+        (2, 3),
+        (3, 4),
+    ),
+    "einsum": (
+        jnp,
+        lambda op, x, w, **o: op("ab,bc->ac", x, w, **o),
+        (2, 3),
+        (3, 4),
+    ),
+    "conv_general_dilated": (
+        jax.lax,
+        lambda op, x, w, **o: op(
+            x, w, (1,), "SAME", dimension_numbers=("NWC", "WIO", "NWC"), **o
+        ),
+        (1, 4, 3),
+        (2, 3, 4),
+    ),
+    "ragged_dot": (
+        jax.lax,
+        lambda op, x, w, **o: op(x, w, jnp.array([1, 1]), **o),
+        (2, 3),
+        (2, 3, 4),
+    ),
+}
+
+
+class _OpModule(nn.Module):
+  """Calls an intercepted op on x and a weight, with the given options."""
+
+  op: str
+  # If set, calls the op of this provider instead of the JAX function.
+  provider: qt.QtProvider | None = None
+
+  @nn.compact
+  def __call__(self, x, **options):
+    jax_module, call, _, w_shape = _INTERCEPTED_OPS[self.op]
+    w = self.param("w", nn.initializers.ones, w_shape)
+    op_owner = jax_module if self.provider is None else self.provider
+    return call(getattr(op_owner, self.op), x, w, **options)
+
+
 class QtTest(parameterized.TestCase):
 
   def test_bwd_reuse_noise(self):
@@ -454,63 +501,121 @@ class QtTest(parameterized.TestCase):
           drhs_red.sharding.spec, pspec(None, None, unreduced={"x"})
       )
 
-  def test_unquantized_dot_general_passes_no_unset_options(self):
-    """JAX versions that predate an option must not get it from Qwix."""
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="dot_general",
+          op="dot_general",
+          expected_kwargs=dict(
+              precision=None, preferred_element_type=None, out_sharding=None
+          ),
+      ),
+      dict(
+          testcase_name="einsum",
+          op="einsum",
+          expected_kwargs=dict(
+              precision=None,
+              preferred_element_type=None,
+              _dot_general=jax.lax.dot_general,
+              out_sharding=None,
+          ),
+      ),
+      dict(
+          testcase_name="conv_general_dilated",
+          op="conv_general_dilated",
+          expected_kwargs=dict(
+              lhs_dilation=None,
+              rhs_dilation=None,
+              dimension_numbers=("NWC", "WIO", "NWC"),
+              feature_group_count=1,
+              batch_group_count=1,
+              precision=None,
+              preferred_element_type=None,
+              out_sharding=None,
+          ),
+      ),
+      dict(
+          testcase_name="ragged_dot",
+          op="ragged_dot",
+          expected_kwargs=dict(
+              precision=None, preferred_element_type=None, group_offset=None
+          ),
+      ),
+  )
+  def test_unquantized_op_passes_options_unchanged(self, op, expected_kwargs):
+    jax_module, _, x_shape, _ = _INTERCEPTED_OPS[op]
+    x = jnp.ones(x_shape, dtype=jnp.float32)
+    mod = _OpModule(op, provider=qt.QtProvider([]))
+    with mock.patch.object(
+        jax_module, op, wraps=getattr(jax_module, op)
+    ) as jax_op:
+      # JAX versions that predate an option must not get it from Qwix.
+      mod.init(jax.random.key(0), x)
+      self.assertEqual(jax_op.call_args.kwargs, expected_kwargs)
+      # Options unknown to Qwix, e.g. from a newer JAX, reach JAX unchanged.
+      with self.assertRaises(TypeError):
+        mod.init(jax.random.key(0), x, new_option="x")
+      self.assertEqual(
+          jax_op.call_args.kwargs, expected_kwargs | dict(new_option="x")
+      )
 
+  @parameterized.parameters(*_INTERCEPTED_OPS)
+  def test_unquantized_op_rejects_unknown_option_like_jax(self, op):
+    x = jnp.ones(_INTERCEPTED_OPS[op][2], dtype=jnp.float32)
+    mod = _OpModule(op)
+    # JAX itself rejects the made-up option, with or without Qwix.
+    with self.assertRaises(TypeError) as jax_error:
+      mod.init(jax.random.key(0), x, new_option="x")
+    qt_mod = qwix_model.quantize_model(mod, qt.QtProvider([]))
+    with self.assertRaises(TypeError) as qt_error:
+      qt_mod.init(jax.random.key(0), x, new_option="x")
+    self.assertEqual(str(qt_error.exception), str(jax_error.exception))
+
+  @parameterized.parameters(*_INTERCEPTED_OPS)
+  def test_quantized_op_options(self, op):
+    x = jnp.ones(_INTERCEPTED_OPS[op][2], dtype=jnp.float32)
+    expected, _ = _OpModule(op).init_with_output(jax.random.key(0), x)
+    rule = qt.QtRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    mod = qwix_model.quantize_model(_OpModule(op), qt.QtProvider([rule]))
+    # Options that Qwix does not know are ignored, like precision.
+    y, _ = mod.init_with_output(jax.random.key(0), x, new_option="x")
+    self.assertEqual(y.shape, expected.shape)
+    with self.assertRaisesRegex(NotImplementedError, "reduction_order"):
+      mod.init(jax.random.key(0), x, reduction_order="linear")
+
+  def test_ragged_dot_out_sharding(self):
     class Module(nn.Module):
       provider: qt.QtProvider
 
       @nn.compact
-      def __call__(self, x, y):
-        return self.provider.dot_general(x, y, (((1,), (0,)), ((), ())))
+      def __call__(self, x, *args, **options):
+        w = self.param("w", nn.initializers.ones, (2, 3, 4))
+        return self.provider.ragged_dot(
+            x, w, jnp.array([1, 1]), *args, **options
+        )
 
     x = jnp.ones((2, 3), dtype=jnp.float32)
-    y = jnp.ones((3, 4), dtype=jnp.float32)
+    spec = jax.sharding.PartitionSpec("x", None)
+    jax_ragged_dot = jax.lax.ragged_dot
+
+    def ragged_dot(*args, out_sharding=None, **kwargs):
+      del out_sharding  # There is no mesh to apply it to.
+      return jax_ragged_dot(*args, **kwargs)
+
+    unquantized = Module(qt.QtProvider([]))
     with mock.patch.object(
-        jax.lax, "dot_general", wraps=jax.lax.dot_general
-    ) as jax_dot_general:
-      Module(qt.QtProvider([])).apply({}, x, y)
-    self.assertEqual(
-        jax_dot_general.call_args.kwargs,
-        dict(precision=None, preferred_element_type=None, out_sharding=None),
-    )
+        jax.lax, "ragged_dot", side_effect=ragged_dot
+    ) as jax_op:
+      # By keyword and, as JAX allows, as the 7th positional argument.
+      unquantized.init(jax.random.key(0), x, out_sharding=spec)
+      self.assertEqual(jax_op.call_args.kwargs["out_sharding"], spec)
+      unquantized.init(jax.random.key(0), x, None, None, None, spec)
+      self.assertEqual(jax_op.call_args.kwargs["out_sharding"], spec)
 
-  def test_unquantized_dot_general_passes_options_through(self):
-    """Options unknown to Qwix, e.g. from a newer JAX, reach JAX unchanged."""
-
-    class Module(nn.Module):
-
-      @nn.compact
-      def __call__(self, x, y, **options):
-        return jax.lax.dot_general(x, y, (((1,), (0,)), ((), ())), **options)
-
-    mod = Module()
-    x = jnp.ones((2, 3), dtype=jnp.float32)
-    y = jnp.ones((3, 4), dtype=jnp.float32)
-    # JAX itself rejects the made-up option, with or without Qwix.
-    with self.assertRaises(TypeError) as jax_error:
-      mod.apply({}, x, y, new_option="x")
-    qt_mod = qwix_model.quantize_model(mod, qt.QtProvider([]))
-    with self.assertRaises(TypeError) as qt_error:
-      qt_mod.apply({}, x, y, new_option="x")
-    self.assertEqual(str(qt_error.exception), str(jax_error.exception))
-
-  def test_quantized_dot_general_options(self):
-    class Module(nn.Module):
-
-      @nn.compact
-      def __call__(self, x, y, **options):
-        return jax.lax.dot_general(x, y, (((1,), (0,)), ((), ())), **options)
-
-    mod = qwix_model.quantize_model(
-        Module(), qt.QtProvider([qt.QtRule(weight_qtype=jnp.int8)])
-    )
-    x = jnp.ones((2, 3), dtype=jnp.float32)
-    y = jnp.ones((3, 4), dtype=jnp.float32)
-    # Options that Qwix does not know are ignored, like precision.
-    self.assertEqual(mod.apply({}, x, y, new_option="x").shape, (2, 4))
-    with self.assertRaisesRegex(NotImplementedError, "reduction_order"):
-      mod.apply({}, x, y, reduction_order="linear")
+    rule = qt.QtRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    quantized = Module(qt.QtProvider([rule]))
+    # ragged_dot_qt can't apply a sharding, so it must not be dropped silently.
+    with self.assertRaisesRegex(NotImplementedError, "out_sharding"):
+      quantized.init(jax.random.key(0), x, out_sharding=spec)
 
   @parameterized.named_parameters(
       dict(testcase_name="dot", op=jnp.dot),
