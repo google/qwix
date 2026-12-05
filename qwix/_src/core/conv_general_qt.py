@@ -196,7 +196,7 @@ def conv_general_qt_fwd(
       dnums,
       feature_group_count,
       batch_group_count,
-      out_sharding,
+      out_sharding=out_sharding,
   )
   residuals = (quantized_lhs, quantized_rhs)
 

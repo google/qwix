@@ -13,6 +13,8 @@
 # limitations under the License.
 
 from collections.abc import Sequence
+import os
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -20,6 +22,8 @@ from jax import numpy as jnp
 from qwix._src.core import conv_general
 from qwix._src.core import conv_general_qt
 from qwix._src.core import qarray
+
+os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=4'
 
 
 def mae(lhs: jax.Array, rhs: jax.Array) -> float:
@@ -366,6 +370,59 @@ class ConvGeneralQtTest(parameterized.TestCase):
     grad_tol = 0 if bwd_qtype is None else 0.01
     self.assertLessEqual(mae(fq_dlhs, qt_dlhs), grad_tol)
     self.assertLessEqual(mae(fq_drhs, qt_drhs), grad_tol)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='fast_replicated_inputs',
+          lhs_qtype='int8',
+          rhs_spec=(None, None, None, None),
+          out_spec=('x', None, None, None),
+      ),
+      dict(
+          testcase_name='fast_sharded_rhs',
+          lhs_qtype='int8',
+          rhs_spec=('x', None, None, None),
+          out_spec=(None, 'x', None, None),
+      ),
+      dict(
+          testcase_name='slow_weight_only',
+          lhs_qtype=None,
+          rhs_spec=('x', None, None, None),
+          out_spec=(None, 'x', None, None),
+      ),
+  )
+  def test_out_sharding(self, lhs_qtype, rhs_spec, out_spec):
+    num_devices = min(len(jax.devices()), 2)
+    mesh = jax.make_mesh(
+        (num_devices,),
+        ('x',),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        devices=jax.devices()[:num_devices],
+    )
+    pspec = jax.sharding.PartitionSpec
+    config = conv_general_qt.ConvGeneralQtConfig(
+        lhs_qtype=lhs_qtype,
+        rhs_qtype='int8',
+    )
+    with jax.set_mesh(mesh):
+      lhs = jax.device_put(
+          jnp.ones((4, 4, 8, 8), dtype=jnp.float32),
+          pspec(None, None, None, None),
+      )
+      rhs = jax.device_put(
+          jnp.ones((8, 4, 3, 3), dtype=jnp.float32),
+          pspec(*rhs_spec),
+      )
+      out = conv_general_qt.conv_general_qt(
+          lhs,
+          rhs,
+          config,
+          window_strides=(1, 1),
+          padding='SAME',
+          dimension_numbers=('NCHW', 'OIHW', 'NCHW'),
+          out_sharding=pspec(*out_spec),
+      )
+      self.assertEqual(jax.typeof(out).sharding.spec, pspec(*out_spec))
 
 
 if __name__ == '__main__':
