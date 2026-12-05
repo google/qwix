@@ -100,6 +100,13 @@ def quantize_weight(
   _, columns = W.shape
   assert H.shape == (columns, columns)
 
+  # Run the algorithm in float32: the error-compensation buffers below are
+  # created with W's dtype, and writing float32 updates into bfloat16 refs
+  # fails. The scale is cast back to W's dtype at the end.
+  orig_dtype = W.dtype
+  W = W.astype(jnp.float32)
+  H = H.astype(jnp.float32)
+
   # Defaults to quantizing all columns in one group; per-channel.
   groupsize = how.tiled_axes.get(1, columns)
 
@@ -179,7 +186,7 @@ def quantize_weight(
     W = W.at[:, i2:].subtract(Err1[...] @ Hinv[i1:i2, i2:])
 
   # Stack the scales and zero points along the column axis.
-  scale = jnp.stack(scales, axis=1)
+  scale = jnp.stack(scales, axis=1).astype(orig_dtype)
   zero_point = None
   if None not in zero_points:
     zero_point = jnp.stack(zero_points, axis=1)

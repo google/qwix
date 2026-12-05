@@ -83,6 +83,29 @@ class GptqCoreTest(parameterized.TestCase):
     logging.info("matmul loss rtn: %s vs. gptq: %s", mse_rtn, mse_gptq)
     self.assertGreater(mse_rtn, mse_gptq)
 
+  def test_quantize_weight_bfloat16(self):
+    """GPTQ accepts bfloat16 weights and returns a scale in the weight dtype."""
+    w = jax.nn.initializers.lecun_normal()(
+        jax.random.key(0), (64, 128), jnp.float32
+    )
+    x = jax.random.t(jax.random.key(1), 5, (128, 256), jnp.float32)
+    h = gptq_core.compute_hessian(x)
+    how = qarray.HowToQuantize(
+        qtype=jnp.int4, channelwise_axes=[0], tiled_axes={1: 32}
+    )
+
+    w_bf16, _ = gptq_core.quantize_weight(w.astype(jnp.bfloat16), h, how)
+    w_f32, _ = gptq_core.quantize_weight(w, h, how)
+
+    self.assertEqual(w_bf16.scale.dtype, jnp.bfloat16)
+    self.assertEqual(w_bf16.qvalue.shape, (64, 128))
+    # Same algorithm in float32, so the dequantized weights stay close.
+    diff = jnp.abs(
+        qarray.dequantize(w_bf16).astype(jnp.float32)
+        - qarray.dequantize(w_f32).astype(jnp.float32)
+    )
+    self.assertLess(float(jnp.mean(diff)), 1e-2)
+
   def test_quantize_weight_defaults_to_per_channel(self):
     """Test GPTQ produces valid QArray when columns isn't divisible by rows."""
     # Shape where columns (453) is not divisible by rows (256), ensures
