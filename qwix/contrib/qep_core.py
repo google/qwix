@@ -49,8 +49,8 @@ def compute_qep_stats(
     A dict with 'hessian' and 'hessian_delta', both (in_features, in_features).
   """
   delta = X_float - X_q
-  hessian = X_q @ X_q.T
-  hessian_delta = delta @ X_q.T
+  hessian = gptq_core.compute_hessian(X_q)
+  hessian_delta = jnp.dot(delta, X_q.T, preferred_element_type=hessian.dtype)
   return {'hessian': hessian, 'hessian_delta': hessian_delta}
 
 
