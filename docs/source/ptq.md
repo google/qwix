@@ -190,3 +190,24 @@ ptq_params = qwix.quantize_params(
 ```
 ````
 `````
+
+(measuring-4-bit-memory)=
+### Measuring 4-bit memory footprint
+
+XLA natively packs 4-bit dtypes (`jnp.int4`, `jnp.uint4`, `jnp.float4_e2m1fn`)
+to 0.5 bytes/element in TPU and GPU HBM, so manual `uint8` nibble-packing is not
+needed (and interferes with XLA's native sub-byte fusion and codegen).
+
+When inspecting a quantized array's size:
+
+*   **`.nbytes` overstates 4-bit device footprint by 2x:** NumPy/`ml_dtypes`
+    reports `itemsize == 1` for sub-byte dtypes, so `qvalue.nbytes` equals 1
+    byte/element. Use `jax.dtypes.itemsize_bits(qvalue.dtype)` for logical
+    bitwidth, and `compiled.memory_analysis()` or
+    `device.memory_stats()['bytes_in_use']` for actual device HBM.
+*   **GPU eager vs. JIT measurement:** On GPU, measuring `bytes_in_use` around
+    an eagerly created or copied array can overstate footprint due to allocator
+    behavior; measure outputs of `@jax.jit` functions instead.
+*   **Host and serialization:** Host NumPy arrays and checkpoint formats without
+    native 4-bit dtypes (such as SafeTensors) still store 1 byte/element unless
+    packed at export time.

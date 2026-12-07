@@ -8,6 +8,13 @@ By wrapping these elements together, `QArray` allows quantized tensors to be
 passed around and manipulated seamlessly, ensuring that the quantization
 context is preserved throughout the computation graph.
 
+```{note}
+For 4-bit `qvalue` dtypes (such as `jnp.int4`), `qvalue.nbytes` reports 1
+byte/element because NumPy/`ml_dtypes` sets `itemsize == 1`, even though XLA
+natively packs 4-bit values to 0.5 bytes/element in TPU and GPU HBM. See
+[Measuring 4-bit memory footprint](ptq.md#measuring-4-bit-memory) for details.
+```
+
 ```{eval-rst}
 .. autoclass:: qwix.QArray
   :members:
