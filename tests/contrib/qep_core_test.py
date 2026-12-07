@@ -56,7 +56,8 @@ class QepCoreTest(parameterized.TestCase):
   def test_compute_qep_stats_bfloat16_inputs(self):
     """bfloat16 inputs give float32 statistics close to the float32 ones."""
     x_float = jax.random.normal(jax.random.key(0), (32, 100))
-    x_q = jnp.round(x_float * 4) / 4
+    # Errors large enough that a bfloat16 X_float - X_q is often inexact.
+    x_q = x_float + jax.random.normal(jax.random.key(1), (32, 100))
     stats = qep_core.compute_qep_stats(
         x_q.astype(jnp.bfloat16), x_float.astype(jnp.bfloat16)
     )
@@ -69,7 +70,7 @@ class QepCoreTest(parameterized.TestCase):
       rel_err = jnp.linalg.norm(stats[name] - ref[name]) / jnp.linalg.norm(
           ref[name]
       )
-      self.assertLess(float(rel_err), 1e-2)
+      self.assertLess(float(rel_err), 1e-5)
 
   def test_weight_correct_identity_with_zero_delta(self):
     """Tests that weight_correct with zero H_delta produces no correction."""
