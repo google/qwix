@@ -222,5 +222,7 @@ def compute_hessian(X: jax.Array) -> jax.Array:
   # bfloat16 model) a bfloat16 result rounds every entry to 8 bits, which can
   # make the damped Hessian indefinite, e.g. after a rotation spreads outlier
   # channels over all inputs, and GPTQ then returns NaN.
+  if not jnp.issubdtype(X.dtype, jnp.floating):
+    X = X.astype(jnp.float32)
   dtype = jnp.promote_types(X.dtype, jnp.float32)
   return jnp.dot(X, X.T, preferred_element_type=dtype)
