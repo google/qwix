@@ -509,6 +509,64 @@ class QArrayTest(parameterized.TestCase):
       qarray.compute_scale_zero_point = original_compute
       qarray.USE_RECIPROCAL_FOR_QUANTIZATION = original_reciprocal
 
+  @parameterized.product(
+      dtype=[jnp.float32, jnp.bfloat16],
+      qtype=[jnp.float8_e5m2, jnp.float8_e4m3fn, jnp.int8],
+      absmax=[1e-15, 1e-30],
+      use_reciprocal=[False, True],
+  )
+  def test_quantize_small_normal_rows_not_flushed(
+      self, dtype, qtype, absmax, use_reciprocal
+  ):
+    # Rows with tiny but normal scales, e.g. backward gradients, must keep their
+    # values instead of quantizing to all zeros.
+    x = jax.random.normal(jax.random.key(0), (4, 64), jnp.float32)
+    x = (x / jnp.max(jnp.abs(x), axis=1, keepdims=True) * absmax).astype(dtype)
+    how = qarray.HowToQuantize(qtype=qtype, channelwise_axes=[0])
+    original_reciprocal = qarray.USE_RECIPROCAL_FOR_QUANTIZATION
+    qarray.USE_RECIPROCAL_FOR_QUANTIZATION = use_reciprocal
+    try:
+      q_array = qarray.quantize(x, how)
+    finally:
+      qarray.USE_RECIPROCAL_FOR_QUANTIZATION = original_reciprocal
+    # Normalize by absmax first; squaring 1e-30 values would underflow.
+    x = x.astype(jnp.float32) / absmax
+    error = qarray.dequantize(q_array).astype(jnp.float32) / absmax - x
+    self.assertLess(jnp.linalg.norm(error) / jnp.linalg.norm(x), 0.1)
+
+  @parameterized.product(
+      dtype=[jnp.float32, jnp.bfloat16, jnp.float16],
+      calibration_method=['absmax', 'minmax'],
+  )
+  def test_quantize_small_normal_rows_int8(self, dtype, calibration_method):
+    # Covers the asymmetric branch and float16, whose scales reach
+    # [tiny, sqrt(tiny)) with ordinary values (absmax 0.1 for int8).
+    absmax = 0.1 if dtype == jnp.float16 else 1e-30
+    x = jax.random.normal(jax.random.key(0), (4, 64), jnp.float32)
+    x = (x / jnp.max(jnp.abs(x), axis=1, keepdims=True) * absmax).astype(dtype)
+    how = qarray.HowToQuantize(
+        qtype=jnp.int8,
+        channelwise_axes=[0],
+        calibration_method=calibration_method,
+    )
+    q_array = qarray.quantize(x, how)
+    x = x.astype(jnp.float32) / absmax
+    error = qarray.dequantize(q_array).astype(jnp.float32) / absmax - x
+    self.assertLess(jnp.linalg.norm(error) / jnp.linalg.norm(x), 0.1)
+
+  @parameterized.parameters(0.0, 1e-15, 1e-30)
+  def test_quantize_nvfp4_underflowing_scale(self, absmax):
+    # The float8_e4m3fn scale of these rows underflows to 0. They must
+    # quantize to 0 without dividing by 0, including the zero element.
+    x = jnp.zeros((2, 16), jnp.float32).at[1, 1:].set(absmax)
+    how = qarray.HowToQuantize(
+        qtype='nvfp4', channelwise_axes=[0], tiled_axes={1: 16}
+    )
+    with jax.debug_nans(True):
+      q_array = qarray.quantize(x, how)
+      dequantized = qarray.dequantize(q_array)
+    self.assertTrue(jnp.all(dequantized == 0))
+
   def test_mxfp_tile_size_validation(self):
     with self.assertRaisesRegex(
         ValueError, 'Format mxfp8 requires `tiled_axes` to be specified.'

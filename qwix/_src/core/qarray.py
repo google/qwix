@@ -548,6 +548,13 @@ def calibrate(array: jax.Array, how: HowToQuantize) -> dict[str, jax.Array]:
     raise ValueError(f'Unsupported calibration: {how.calibration_method}')
 
 
+def replace_subnormal_scale(scale: jax.Array) -> jax.Array:
+  """Replaces zero and subnormal scales (flushed to 0 on TPU) with 1.0."""
+  return jnp.where(
+      scale < jnp.finfo(scale.dtype).tiny, jnp.ones_like(scale), scale
+  )
+
+
 def compute_scale_zero_point(
     calibration: Mapping[str, jax.Array], qtype: jax.typing.DTypeLike
 ) -> tuple[jax.Array, jax.Array | None]:
@@ -563,17 +570,14 @@ def compute_scale_zero_point(
   """
   if 'min' in calibration and 'max' in calibration:
     qmin, qmax = numerics.get_asymmetric_bound(qtype)
-    scale = (calibration['max'] - calibration['min']) / (qmax - qmin)
-    tiny_sqrt = jnp.sqrt(jnp.finfo(scale.dtype).tiny)
-    scale = jnp.where(scale < tiny_sqrt, jnp.ones_like(scale), scale)
+    scale = replace_subnormal_scale(
+        (calibration['max'] - calibration['min']) / (qmax - qmin)
+    )
     zero_point = qmin - calibration['min'] / scale
     zero_point = numerics.convert_to(zero_point, qtype)
   elif 'absmax' in calibration:
     qmax = numerics.get_symmetric_bound(qtype)
-    scale = calibration['absmax'] / qmax
-    # Maybe adding an epsilon (1e-7) is faster?
-    tiny_sqrt = jnp.sqrt(jnp.finfo(scale.dtype).tiny)
-    scale = jnp.where(scale < tiny_sqrt, jnp.ones_like(scale), scale)
+    scale = replace_subnormal_scale(calibration['absmax'] / qmax)
     zero_point = None
   else:
     raise ValueError(f'Unsupported calibration: {calibration}')
@@ -613,6 +617,9 @@ def compute_scale_zero_point(
     scale = jnp.where(scale > 0, scale_pow2, scale)
   elif qtype == 'nvfp4':
     scale = numerics.convert_to(scale, jnp.float8_e4m3fn).astype(scale.dtype)
+    # Scales at or below 2**-10 round to 0 in float8_e4m3fn. Use 1.0 instead so
+    # quantization does not divide by 0; such rows quantize to 0 in fp4.
+    scale = jnp.where(scale == 0, jnp.ones_like(scale), scale)
   return scale, zero_point
 
 

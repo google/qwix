@@ -766,6 +766,34 @@ class MultiPassDotTest(parameterized.TestCase):
     snr = compute_snr_db(true_scaled, res_scaled)
     self.assertGreater(snr, 40.0)
 
+  @parameterized.parameters(
+      'two_pass_lhs_fp8',
+      'three_pass_fp8',
+      'four_pass_fp8',
+      'three_pass_mxfp8_mxfp4/mxfp4_mxfp4/mxfp4',
+  )
+  def test_tiny_normal_rows_are_finite(self, mode):
+    """Verifies rows whose shifted residual or block scales go subnormal."""
+    dnums = (((1,), (0,)), ((), ()))
+    row = jnp.linspace(-1.0, 1.0, 64, dtype=jnp.float32).at[0].set(0.0)
+    absmax = jnp.array([[0.0], [1e-35], [1e-30], [1.0]], jnp.float32)
+    lhs = (absmax * row).astype(jnp.bfloat16)
+    rhs = jax.random.normal(self.rng, (64, 4), jnp.float32).astype(jnp.bfloat16)
+    with jax.debug_nans(True):
+      res = multipass_dot.multipass_dot_general(
+          lhs, rhs, dnums, multipass_mode=mode
+      )
+    self.assertTrue(jnp.isfinite(res).all())
+    # The zero row stays exactly 0 and the normal row stays accurate, so a guard
+    # that zeroes everything cannot pass.
+    np.testing.assert_array_equal(res[0], 0.0)
+    ref = lax.dot_general(
+        lhs.astype(jnp.float32), rhs.astype(jnp.float32), dnums
+    )
+    self.assertLess(
+        jnp.linalg.norm(res[3] - ref[3]) / jnp.linalg.norm(ref[3]), 0.05
+    )
+
   def test_bilinear_scaling_and_transposition_symmetry(self):
     """Verifies transposition symmetry and exact bilinear scaling of multi-pass."""
     k1, k2 = jax.random.split(self.rng)

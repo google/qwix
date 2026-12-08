@@ -109,8 +109,8 @@ class ReferenceNumericsTest(parameterized.TestCase):
       self, dtype, qtype
   ):
     x = jax.random.normal(jax.random.key(0), (32, 256), dtype=dtype) * 7.5
-    # Include an all-zero row and an extreme-outlier row to exercise tiny_sqrt
-    # clamping and integer/fp8 saturation boundaries.
+    # Include an all-zero row and an extreme-outlier row to exercise the zero
+    # scale guard and integer/fp8 saturation boundaries.
     x = x.at[0].set(0.0)
     x = x.at[1, 0].set(jnp.asarray(127.5, dtype=dtype))
 

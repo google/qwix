@@ -180,7 +180,9 @@ def _mxfp4_weight_dot_general(
   # without rounding (dividing by a power of two only changes the exponent).
   s_max = jnp.max(w_scale, axis=0)
   s_max = jnp.where(s_max == 0, 1.0, s_max)
-  ratio = w_scale * (_E5M2_HEADROOM / s_max)
+  # Divide first: w_scale / s_max <= 1, while _E5M2_HEADROOM / s_max overflows
+  # to inf for a tiny s_max. Both are exact for the power-of-two mxfp4 scales.
+  ratio = (w_scale / s_max) * _E5M2_HEADROOM
   w_q = w_q.astype(jnp.bfloat16).reshape(
       k // _MXFP4_BLOCK_SIZE, _MXFP4_BLOCK_SIZE, n
   )

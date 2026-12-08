@@ -214,9 +214,9 @@ def scale_from_absmax_f32(
   """
   orig_dt = jnp.dtype(orig_dtype)
   qmax = float(np.asarray(numerics.get_symmetric_bound(qdtype), dtype=orig_dt))
-  tiny_sqrt = float(np.sqrt(np.finfo(orig_dt).tiny))
+  tiny = float(np.finfo(orig_dt).tiny)
   raw_scale_f32 = (absmax_f32 / qmax).astype(orig_dt).astype(jnp.float32)
-  return jnp.where(raw_scale_f32 < tiny_sqrt, 1.0, raw_scale_f32)
+  return jnp.where(raw_scale_f32 < tiny, 1.0, raw_scale_f32)
 
 
 def quantize_with_scale_2d(

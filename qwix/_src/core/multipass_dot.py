@@ -224,6 +224,8 @@ def _residual_decompose(
       scale_p = (base_scale * (2.0 ** (-shift_bits * p))).astype(
           base_scale.dtype
       )
+      # Shifted scales can go subnormal; their tiny residuals quantize to 0.
+      scale_p = qarray.replace_subnormal_scale(scale_p)
       q = qarray.quantize_with_scale_zero_point(
           current,
           how.qtype,
@@ -797,7 +799,9 @@ def _block_shift_to_fp8(
     max_scale = jnp.max(operand.scale, axis=ca_axes, keepdims=True)
     max_scale = jnp.where(max_scale == 0, 1.0, max_scale)
     fp8_block_scale = max_scale / shift_factor
-    rel_scale = operand.scale / fp8_block_scale
+    # Divide by max_scale first, as the coarse-tile branch below does, so a
+    # tiny max_scale cannot make the divisor underflow to 0.
+    rel_scale = (operand.scale / max_scale) * shift_factor
   else:
     fine_tile_size = k_dim // s_dim
     if tile_size < fine_tile_size:
