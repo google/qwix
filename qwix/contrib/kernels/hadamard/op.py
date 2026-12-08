@@ -349,6 +349,8 @@ def _can_fuse_lhs_quantize_in_qt(
       and not qt_config.lhs_disable_channelwise_axes
       and qt_config.lhs_collect_quant_stat is None
       and qt_config.lhs_calibration_method == "absmax"
+      and qt_config.lhs_sparsity is None
+      and qt_config.rhs_sparsity is None
   )
 
 
@@ -444,7 +446,8 @@ def hadamard_dot_general_qt(
   scales and keeps quantized residuals (`use_original_residuals=False`), `lhs`
   is rotated and quantized in a single VMEM pass without materializing the
   rotated floating-point activation in HBM. Otherwise (e.g.
-  `use_original_residuals=True` or subchannel-tiled lhs scales), composes
+  `use_original_residuals=True`, subchannel-tiled lhs scales, or
+  `lhs_sparsity`/`rhs_sparsity`), composes
   `hadamard_rotate(lhs, ...)` with `dot_general_qt.dot_general_qt`.
 
   Args:
