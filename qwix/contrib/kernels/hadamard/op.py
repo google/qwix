@@ -349,6 +349,8 @@ def _can_fuse_lhs_quantize_in_qt(
       and not qt_config.lhs_disable_channelwise_axes
       and qt_config.lhs_collect_quant_stat is None
       and qt_config.lhs_calibration_method == "absmax"
+      and qt_config.lhs_sparsity is None
+      and qt_config.rhs_sparsity is None
   )
 
 
