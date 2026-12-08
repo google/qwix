@@ -30,6 +30,8 @@ dynamic = ["version"]
 [project.optional-dependencies]
 dev = [
   "pytest",
+  # Used by dot_general_qt_test.py (metrax.SNR).
+  "google-metrax",
 ]
 docs = [
   "myst-nb",
@@ -53,8 +55,31 @@ version = {attr = "qwix.version.__version__"}
 [tool.setuptools.packages.find]
 include = ["qwix*"]
 
+[tool.pytest.ini_options]
+# Test directories have no __init__.py files, so test modules in different
+# directories can share a basename (e.g. op_test.py).
+addopts = "--import-mode=importlib"
+
 [tool.pyrefly]
 project-includes = [
   "**/*.py*",
   "**/*.ipynb",
 ]
+# Keep OSS type checks aligned with internal Pyrefly settings (notably avoiding
+# return-type inference on unannotated upstream APIs such as pl.kernel).
+infer-with-first-use = false
+check-unannotated-defs = true
+infer-return-types = "never"
+
+[tool.pyrefly.errors]
+implicit-import = false
+unused-coroutine = false
+protocol-implicitly-defined-attribute = false
+redundant-condition = false
+unreachable = false
+unsafe-overlap = false
+redefinition = false
+bad-dunder-all = false
+bad-override-mutable-attribute = false
+bad-override-param-name = false
+abstract-method-call = false
