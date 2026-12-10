@@ -127,7 +127,9 @@ def _slow_conv_general_dilated(
   if isinstance(rhs, qarray.QArray):
     rhs = qarray.dequantize(rhs)
   if lhs.dtype != rhs.dtype:
-    common_dtype = jnp.result_type(lhs.dtype, rhs.dtype)
+    _, common_dtype = qarray.get_accumulator_and_result_type(
+        lhs, rhs, preferred_element_type=None
+    )
     lhs = lhs.astype(common_dtype)
     rhs = rhs.astype(common_dtype)
   return jax.lax.conv_general_dilated(
@@ -312,7 +314,7 @@ def conv_general_dilated(
       use_fast_path = False
       break
 
-  # CuDNN does not support int8 x int8 -> int32 convolutions on GPU.
+  # CuDNN does not support integer convolutions with int32 output on GPU.
   if (
       use_fast_path
       and _get_device_platform() == 'gpu'

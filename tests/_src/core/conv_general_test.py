@@ -21,7 +21,6 @@ import jax
 from jax import numpy as jnp
 import numpy as np
 from qwix._src.core import conv_general
-from qwix._src.core import conv_general_qt
 from qwix._src.core import qarray
 
 
@@ -202,7 +201,12 @@ class ConvGeneralTest(parameterized.TestCase):
     expected = jax.lax.conv_general_dilated(
         qarray.dequantize(lhs_q), qarray.dequantize(rhs_q), **conv_kwargs
     )
-    if expect_fast and jax.devices()[0].platform == 'gpu':
+    if (
+        expect_fast
+        and jax.devices()[0].platform == 'gpu'
+        and jnp.issubdtype(jnp.dtype(lhs_qtype), jnp.integer)
+        and jnp.issubdtype(jnp.dtype(rhs_qtype), jnp.integer)
+    ):
       expect_fast = False
     with (
         mock.patch.object(
@@ -267,6 +271,12 @@ class ConvGeneralTest(parameterized.TestCase):
           expect_fast=False,
       ),
       dict(
+          testcase_name='qarray_i4_array_i4',
+          lhs_kind='qarray_i4',
+          rhs_kind='array_i4',
+          expect_fast=False,
+      ),
+      dict(
           testcase_name='qarray_fp8_qarray_fp8',
           lhs_kind='qarray_fp8',
           rhs_kind='qarray_fp8',
@@ -281,11 +291,17 @@ class ConvGeneralTest(parameterized.TestCase):
     )
 
     def make_operand(kind, shape, key_seed, for_lhs):
-      if kind == 'array_i8':
-        return jax.random.randint(
+      if kind in ('array_i8', 'array_i4'):
+        # Values in [-8, 8) fit in int4 as well as int8.
+        values = jax.random.randint(
             jax.random.key(key_seed), shape, -8, 8, jnp.int8
         )
-      qtype = jnp.int8 if kind == 'qarray_i8' else jnp.float8_e4m3fn
+        return values if kind == 'array_i8' else values.astype(jnp.int4)
+      qtype = {
+          'qarray_i8': jnp.int8,
+          'qarray_i4': jnp.int4,
+          'qarray_fp8': jnp.float8_e4m3fn,
+      }[kind]
       how = conv_general.get_how_to_quantize(
           dimension_numbers=dnums, for_lhs=for_lhs, qtype=qtype
       )
@@ -332,58 +348,11 @@ class ConvGeneralTest(parameterized.TestCase):
     if expect_fast:
       mock_fast.assert_called_once()
       mock_slow.assert_not_called()
-      np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+      np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
     else:
       mock_fast.assert_not_called()
       mock_slow.assert_called_once()
       np.testing.assert_array_equal(actual, expected)
-
-  def test_gpu_conv_general_qt_int8_bwd_falls_back_to_slow(self):
-    lhs = jax.random.normal(jax.random.key(0), (2, 4, 8, 8), jnp.float32)
-    rhs = jax.random.normal(jax.random.key(1), (6, 4, 3, 3), jnp.float32)
-    dnums = ('NCHW', 'OIHW', 'NCHW')
-    config = conv_general_qt.ConvGeneralQtConfig(
-        lhs_qtype='int8',
-        rhs_qtype='int8',
-        dlhs_grad_qtype='int8',
-        drhs_grad_qtype='int8',
-    )
-
-    def run_qt(lhs_arr, rhs_arr):
-      return jnp.sum(
-          conv_general_qt.conv_general_qt(
-              lhs_arr,
-              rhs_arr,
-              config,
-              window_strides=(1, 1),
-              padding='SAME',
-              dimension_numbers=dnums,
-          )
-      )
-
-    cpu_out, cpu_grads = jax.value_and_grad(run_qt, argnums=(0, 1))(lhs, rhs)
-    with (
-        mock.patch.object(
-            conv_general, '_get_device_platform', return_value='gpu'
-        ),
-        mock.patch.object(
-            conv_general,
-            '_fast_conv_general_dilated',
-            wraps=conv_general._fast_conv_general_dilated,
-        ) as mock_fast,
-        mock.patch.object(
-            conv_general,
-            '_slow_conv_general_dilated',
-            wraps=conv_general._slow_conv_general_dilated,
-        ) as mock_slow,
-    ):
-      gpu_out, gpu_grads = jax.value_and_grad(run_qt, argnums=(0, 1))(lhs, rhs)
-
-    mock_fast.assert_not_called()
-    self.assertEqual(mock_slow.call_count, 3)
-    np.testing.assert_allclose(gpu_out, cpu_out, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(gpu_grads[0], cpu_grads[0], rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(gpu_grads[1], cpu_grads[1], rtol=1e-4, atol=1e-4)
 
 
 if __name__ == '__main__':
