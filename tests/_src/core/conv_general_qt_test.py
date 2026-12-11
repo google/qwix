@@ -14,6 +14,7 @@
 
 from collections.abc import Sequence
 import os
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -370,6 +371,50 @@ class ConvGeneralQtTest(parameterized.TestCase):
     grad_tol = 0 if bwd_qtype is None else 0.01
     self.assertLessEqual(mae(fq_dlhs, qt_dlhs), grad_tol)
     self.assertLessEqual(mae(fq_drhs, qt_drhs), grad_tol)
+
+  def test_gpu_conv_general_qt_int8_bwd_falls_back_to_slow(self):
+    lhs = jax.random.normal(jax.random.key(0), (2, 4, 8, 8), jnp.float32)
+    rhs = jax.random.normal(jax.random.key(1), (6, 4, 3, 3), jnp.float32)
+    g = jax.random.normal(jax.random.key(2), (2, 6, 8, 8), jnp.float32)
+    dnums = ('NCHW', 'OIHW', 'NCHW')
+    config = conv_general_qt.ConvGeneralQtConfig(
+        lhs_qtype='int8',
+        rhs_qtype='int8',
+        dlhs_grad_qtype='int8',
+        drhs_grad_qtype='int8',
+    )
+
+    def run_qt(l, r):
+      return conv_general_qt.conv_general_qt(
+          l, r, config, (1, 1), 'SAME', dimension_numbers=dnums
+      )
+
+    ref_out, ref_vjp = jax.vjp(run_qt, lhs, rhs)
+    ref_dlhs, ref_drhs = ref_vjp(g)
+    with (
+        mock.patch.object(
+            conv_general, '_get_device_platform', return_value='gpu'
+        ),
+        mock.patch.object(
+            conv_general,
+            '_fast_conv_general_dilated',
+            wraps=conv_general._fast_conv_general_dilated,
+        ) as mock_fast,
+        mock.patch.object(
+            conv_general,
+            '_slow_conv_general_dilated',
+            wraps=conv_general._slow_conv_general_dilated,
+        ) as mock_slow,
+    ):
+      gpu_out, gpu_vjp = jax.vjp(run_qt, lhs, rhs)
+      gpu_dlhs, gpu_drhs = gpu_vjp(g)
+
+    # Forward, dlhs and drhs convolutions all take the slow path on GPU.
+    mock_fast.assert_not_called()
+    self.assertEqual(mock_slow.call_count, 3)
+    self.assertLessEqual(mae(ref_out, gpu_out), 0.004)
+    self.assertLessEqual(mae(ref_dlhs, gpu_dlhs), 0.004)
+    self.assertLessEqual(mae(ref_drhs, gpu_drhs), 0.004)
 
   @parameterized.named_parameters(
       dict(

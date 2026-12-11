@@ -126,6 +126,12 @@ def _slow_conv_general_dilated(
     lhs = qarray.dequantize(lhs)
   if isinstance(rhs, qarray.QArray):
     rhs = qarray.dequantize(rhs)
+  if lhs.dtype != rhs.dtype:
+    _, common_dtype = qarray.get_accumulator_and_result_type(
+        lhs, rhs, preferred_element_type=None
+    )
+    lhs = lhs.astype(common_dtype)
+    rhs = rhs.astype(common_dtype)
   return jax.lax.conv_general_dilated(
       lhs,
       rhs,
@@ -241,6 +247,18 @@ def _fast_conv_general_dilated(
   return res.astype(result_type)
 
 
+def _get_device_platform() -> str:
+  """Returns the abstract mesh's device platform, else the default backend's."""
+  if (ad := jax.sharding.get_abstract_mesh().abstract_device) is not None:
+    return ad.platform
+  return jax.devices()[0].platform
+
+
+def _is_integer_operand(x: qarray.MaybeQArray) -> bool:
+  dtype = x.qvalue.dtype if isinstance(x, qarray.QArray) else x.dtype
+  return jnp.issubdtype(dtype, jnp.integer)
+
+
 def conv_general_dilated(
     lhs: qarray.MaybeQArray,
     rhs: qarray.MaybeQArray,
@@ -295,6 +313,16 @@ def conv_general_dilated(
     elif isinstance(x, jax.Array) and numerics.should_quantize(x.dtype):
       use_fast_path = False
       break
+
+  # CuDNN does not support integer convolutions with int32 output on GPU.
+  if (
+      use_fast_path
+      and _get_device_platform() == 'gpu'
+      and (isinstance(lhs, qarray.QArray) or isinstance(rhs, qarray.QArray))
+      and _is_integer_operand(lhs)
+      and _is_integer_operand(rhs)
+  ):
+    use_fast_path = False
 
   if use_fast_path:
     return _fast_conv_general_dilated(
