@@ -24,10 +24,13 @@ from qwix._src.core import qarray
 from qwix._src.core import sparsity
 
 os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=4'
-jax.config.update('jax_threefry_partitionable', False)
 
 
 class QArrayTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(jax.threefry_partitionable(False))
 
   def _make_array(self, shape, asymmetric=False):
     zero_point = 1 if asymmetric else 0

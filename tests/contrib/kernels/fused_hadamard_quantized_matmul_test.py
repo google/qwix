@@ -45,6 +45,13 @@ def _absmax_quantize(
 
 class FusedHadamardQuantizedMatmulTest(parameterized.TestCase):
 
+  def setUp(self):
+    super().setUp()
+    if jax.devices()[0].platform != "tpu":
+      self.skipTest(
+          "Fused Hadamard quantized matmul is a TPU-only Pallas kernel."
+      )
+
   @parameterized.parameters(
       (128, 128, 128, 128, 1, 1, 1),
       (128, 128, 128, 128, 128, 1, 1),
