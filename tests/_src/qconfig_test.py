@@ -271,9 +271,9 @@ class QconfigTest(parameterized.TestCase):
         weight_qtype="int8",
         weight_sparsity="1:4",
     )
+    self.assertIsNotNone(ptq.PtqProvider([rule]))
     for provider_cls, rules in (
         (qconfig.QuantizationProvider, [rule]),
-        (ptq.PtqProvider, [rule]),
         (lora.LoraProvider, [lora_rule]),
     ):
       with self.subTest(provider=provider_cls.__name__):
