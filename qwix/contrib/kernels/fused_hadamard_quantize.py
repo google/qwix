@@ -40,6 +40,45 @@ def quantize_a_tile(x, dtype=jnp.int8):
   return x, s
 
 
+def _validate_tiling(
+    m: int,
+    n: int,
+    bm: int,
+    bn: int,
+    sm_global: int,
+    sn_global: int,
+) -> tuple[tuple[int, int], int, int, int, int]:
+  """Validates tiling dimensions and returns grid and per-block tile sizes."""
+  if m <= 0 or n <= 0:
+    raise ValueError(f"Input dimensions must be positive, but got {(m, n)}.")
+  if bm <= 0 or bn <= 0 or sm_global <= 0 or sn_global <= 0:
+    raise ValueError(
+        "Block and scale dimensions must be positive, but got"
+        f" {bm=}, {bn=}, {sm_global=}, {sn_global=}."
+    )
+  if m % bm != 0 or n % bn != 0:
+    raise ValueError(
+        f"Input shape ({m=}, {n=}) must be divisible by block sizes"
+        f" ({bm=}, {bn=})."
+    )
+  grid = (m // bm, n // bn)
+  if sm_global % grid[0] != 0 or sn_global % grid[1] != 0:
+    raise ValueError(
+        f"Scale shapes ({sm_global=}, {sn_global=}) must be divisible by grid"
+        f" dimensions {grid}."
+    )
+  sm = sm_global // grid[0]
+  sn = sn_global // grid[1]
+  if bm % sm != 0 or bn % sn != 0:
+    raise ValueError(
+        "Blockspec dimensions must be divisible by the scale shapes, but got"
+        f" {bm=}, {bn=}, {sm=}, {sn=}."
+    )
+  m_tile_size = bm // sm
+  n_tile_size = bn // sn
+  return grid, sm, sn, m_tile_size, n_tile_size
+
+
 def fused_hadamard_quantize_kernel(
     x_hbm: jax.Ref,
     had_mat_hbm: jax.Ref,
@@ -54,37 +93,52 @@ def fused_hadamard_quantize_kernel(
   """Fused Hadamard Quantize Kernel.
 
   Args:
-    x_hbm: Reference to the input array in hbm (m, k)
-    had_mat_hbm: Reference to the Hadamard matrix in hbm (had_size, had_size)
-    xq_hbm: Reference to the output array in hbm (m, k)
-    s_hbm: Reference to the output scale array in hbm (sm, sn, 1, 1)
-    bm: blockspec for the m dimension
-    bn: blockspec for the n dimension
-    sm_global: Scale shape for the m dimension
-    sn_global: Scale shape for the n dimension
-  """
-  # Grid
-  m, n = x_hbm.shape
-  grid = (pl.cdiv(m, bm), pl.cdiv(n, bn))
+    x_hbm: Reference to the input array in hbm with shape (m, n).
+    had_mat_hbm: Reference to the Hadamard matrix in hbm with shape (n //
+      sn_global, n // sn_global).
+    xq_hbm: Reference to the int8 output array in hbm with shape (m, n).
+    s_hbm: Reference to the output scale array in hbm with shape (sm_global,
+      sn_global, 1, 1).
+    bm: Block size for the m dimension; must divide m.
+    bn: Block size for the n dimension; must divide n.
+    sm_global: Global scale count for the m dimension; must divide m and be
+      divisible by m // bm.
+    sn_global: Global scale count for the n dimension; must divide n and be
+      divisible by n // bn.
 
-  # Scale shapes within the kernel
-  sm = pl.cdiv(sm_global, grid[0])
-  sn = pl.cdiv(sn_global, grid[1])
+  Raises:
+    ValueError: If input shapes, block sizes, scale shapes, or dtypes are
+      incompatible.
+  """
+  if x_hbm.ndim != 2:
+    raise ValueError(f"x_hbm must be 2D, but got shape {x_hbm.shape}.")
+  m, n = x_hbm.shape
+  grid, sm, sn, m_tile_size, n_tile_size = _validate_tiling(
+      m, n, bm, bn, sm_global, sn_global
+  )
+  if xq_hbm.shape != (m, n):
+    raise ValueError(
+        f"xq_hbm shape {xq_hbm.shape} must match x_hbm shape {(m, n)}."
+    )
+  if jnp.dtype(xq_hbm.dtype) != jnp.int8:
+    raise ValueError(
+        f"Only int8 quantization is supported, but got {xq_hbm.dtype}."
+    )
+  if s_hbm.shape != (sm_global, sn_global, 1, 1):
+    raise ValueError(
+        f"s_hbm shape {s_hbm.shape} must equal {(sm_global, sn_global, 1, 1)}."
+    )
+  if had_mat_hbm.shape != (n_tile_size, n_tile_size):
+    raise ValueError(
+        f"had_mat_hbm shape {had_mat_hbm.shape} must match"
+        f" {(n_tile_size, n_tile_size)}."
+    )
 
   # Blockspecs for the kernel
   x_spec = pl.BlockSpec((bm, bn), lambda a, b: (a, b))
   had_mat_spec = pl.BlockSpec(had_mat_hbm.shape, lambda a, b: (0, 0))
   xq_spec = pl.BlockSpec((bm, bn), lambda a, b: (a, b))
   s_spec = pl.BlockSpec((sm, sn, 1, 1), lambda a, b: (a, b, 0, 0))
-
-  # Tile sizes corresponding to scale entries
-  m_tile_size = pl.cdiv(bm, sm)
-  n_tile_size = pl.cdiv(bn, sn)
-  if bm % sm != 0 or bn % sn != 0:
-    raise ValueError(
-        "Blockspec dimensions must be divisible by the scale shapes, but got"
-        f" {bm=}, {bn=}, {sm=}, {sn=}"
-    )
 
   # Kernel body
   def kernel_body(
@@ -131,21 +185,46 @@ def fused_hadamard_quantize(
     sn: int,
     dtype: jax.typing.DTypeLike = jnp.int8,
     hadamard_power: int,
-):
+) -> tuple[jax.Array, jax.Array]:
   """Fused Hadamard Quantization.
 
   Args:
-    x: Input array (m, k)
-    bm: blockspec for the m dimension
-    bn: blockspec for the n dimension
-    sm: Scale shape for the m dimension
-    sn: Scale shape for the n dimension
-    dtype: Output quantized dtype
-    hadamard_power: Power of 2 for the Hadamard matrix
+    x: 2D input array with shape (m, n).
+    bm: Block size for the m dimension; must divide m.
+    bn: Block size for the n dimension; must divide n.
+    sm: Scale count for the m dimension; must divide m and be divisible by m //
+      bm.
+    sn: Scale count for the n dimension; must divide n and be divisible by n //
+      bn.
+    dtype: Output quantized dtype. Only int8 is supported.
+    hadamard_power: Non-negative power of 2 for the Hadamard matrix, where 2 **
+      hadamard_power must equal n // sn.
 
   Returns:
-    A tuple of the quantized array and the scales.
+    A tuple of the quantized array with shape (m, n) and the scales with shape
+    (sm, sn).
+
+  Raises:
+    ValueError: If dtype is unsupported, x is not 2D, hadamard_power is invalid,
+      or block and scale dimensions are not cleanly divisible.
   """
+  if jnp.dtype(dtype) != jnp.int8:
+    raise ValueError("Only int8 quantization is supported.")
+  if x.ndim != 2:
+    raise ValueError(f"Input array must be 2D, but got shape {x.shape}.")
+  if hadamard_power < 0:
+    raise ValueError(
+        f"hadamard_power must be non-negative, got {hadamard_power}."
+    )
+  m, n = x.shape
+  _, _, _, _, n_tile_size = _validate_tiling(m, n, bm, bn, sm, sn)
+  had_size = 1 << hadamard_power
+  if had_size != n_tile_size:
+    raise ValueError(
+        f"Hadamard matrix size ({had_size}) must match the tile size of the"
+        f" unquantized matrix ({n_tile_size})."
+    )
+
   # Create the tensor core mesh
   tc_mesh = pltpu.TensorCoreMesh(axis_name=_CORE_AXIS_NAME)
 
@@ -153,7 +232,6 @@ def fused_hadamard_quantize(
   xq_out_type = jax.core.ShapedArray(x.shape, dtype)
   s_out_type = jax.core.ShapedArray((sm, sn, 1, 1), x.dtype)
 
-  had_size = int(2**hadamard_power)
   had_mat = hadamard_rot._create_hadamard_matrix(  # pylint: disable=protected-access
       hadamard_power,
       None,
@@ -163,14 +241,6 @@ def fused_hadamard_quantize(
   )[
       0
   ]
-  n_tile_size = x.shape[1] // sn
-  if dtype != jnp.int8:
-    raise ValueError("Only int8 quantization is supported.")
-  if had_size != n_tile_size:
-    raise ValueError(
-        "Hadamard matrix size must match the tile size of the unquantized"
-        " matrix."
-    )
 
   # Create the kernel with kwargs
   kernel = functools.partial(
