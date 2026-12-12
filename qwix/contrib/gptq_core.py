@@ -79,6 +79,8 @@ def quantize_weight(
     how: qarray.HowToQuantize,
     blocksize: int = 128,
     percdamp: float = 0.01,
+    *,
+    scale_dtype: jax.typing.DTypeLike | None = None,
 ) -> tuple[qarray.QArray, jax.Array]:
   """Quantize a weight matrix using GPTQ.
 
@@ -92,6 +94,7 @@ def quantize_weight(
     how: how to quantize W.
     blocksize: the GPTQ algorithm blocksize (should usually not be changed)
     percdamp: the percentage of the average diagonal used for dampening H.
+    scale_dtype: dtype of the returned scale. Defaults to the dtype of W.
 
   Returns:
     a tuple of (W_q, Losses), where W_q is the quantized weight matrix as a
@@ -99,6 +102,19 @@ def quantize_weight(
   """
   _, columns = W.shape
   assert H.shape == (columns, columns)
+
+  # Run the algorithm in at least float32. The buffers below (Q, Losses, W1,
+  # Err1, Losses1) follow the working dtype, and with bfloat16 weights the
+  # float32 updates computed from H could not be written into them. W and H
+  # are only upcast (a float64 input stays float64). Each scale is rounded to
+  # scale_dtype as soon as it is found, so the error compensation uses the
+  # same scale values that are returned. Losses stays in the working dtype.
+  if scale_dtype is None:
+    scale_dtype = W.dtype
+  work_dtype = jnp.promote_types(W.dtype, H.dtype)
+  work_dtype = jnp.promote_types(work_dtype, jnp.float32)
+  W = W.astype(work_dtype)
+  H = H.astype(work_dtype)
 
   # Defaults to quantizing all columns in one group; per-channel.
   groupsize = how.tiled_axes.get(1, columns)
@@ -154,6 +170,10 @@ def quantize_weight(
         scale, zero_point = find_params(
             W[:, (i1 + i) : (i1 + i + groupsize)], how
         )
+        scale = scale.astype(scale_dtype)
+        # find_params guards tiny scales in the working dtype; a narrower
+        # scale_dtype (e.g. float16) can still flush them to zero.
+        scale = jnp.where(scale == 0, 1, scale).astype(work_dtype)
         scales.append(scale.squeeze(1))
         zero_points.append(zero_point and zero_point.squeeze(1))
 
@@ -179,7 +199,7 @@ def quantize_weight(
     W = W.at[:, i2:].subtract(Err1[...] @ Hinv[i1:i2, i2:])
 
   # Stack the scales and zero points along the column axis.
-  scale = jnp.stack(scales, axis=1)
+  scale = jnp.stack(scales, axis=1).astype(scale_dtype)
   zero_point = None
   if None not in zero_points:
     zero_point = jnp.stack(zero_points, axis=1)
