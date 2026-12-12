@@ -62,7 +62,9 @@ class WithAux(Generic[ArrayTypeVar]):
 
   def astype(self, dtype):
     new_value = flax_util.unbox(self.array).astype(dtype)
-    return self.replace(array=flax_util.update_boxed(self.array, value=new_value))  # pyrefly: ignore[missing-attribute]
+    return self.replace(  # pyrefly: ignore[missing-attribute]
+        array=flax_util.update_boxed(self.array, value=new_value)  # pyrefly: ignore[bad-argument-type]
+    )
 
   def reshape(self, *shape):
     if len(shape) == 1:
