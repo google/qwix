@@ -12,7 +12,7 @@ context is preserved throughout the computation graph.
 .. autoclass:: qwix.QArray
   :members:
   :undoc-members:
-  :exclude-members: qvalue, scale, zero_point, qtype
+  :exclude-members: qvalue, scale, zero_point, qtype, dtype
 
 .. autofunction:: qwix.quantize
 .. autofunction:: qwix.dequantize

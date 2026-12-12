@@ -252,7 +252,7 @@ class SparseArray:
   @property
   def dtype(self) -> jnp.dtype:
     """Returns the logical dequantized dtype."""
-    return self.values.dtype
+    return jnp.dtype(self.values.dtype)
 
   def astype(self, dtype: jax.typing.DTypeLike) -> 'SparseArray':
     """Casts the logical dtype of `values`."""

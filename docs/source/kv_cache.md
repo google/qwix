@@ -151,9 +151,14 @@ attn_logits = qwix.einsum('btkgd,bskd->bkgts', q_step, k_cached)
         shape `[B, S, 1, 1]`) for an even smaller scale footprint.
 *   **Scale dtype (`scale_dtype`)**:
     *   Use `scale_dtype=jnp.bfloat16` for `bfloat16` activations (or
-        `jnp.float32` for `float32` activations) to preserve full exponent range
-        and keep `P @ V` on the scale-folding fast path without promoting
-        `bfloat16` outputs to `float32`.
+        `jnp.float32` for `float32` activations) to minimize scale memory and
+        ensure `QArray(cached_val, cached_scale)` wrapper reads default to
+        `bfloat16`. Note that `qwix.quantize(..., scale_dtype=jnp.float32)` on
+        a `bfloat16` tensor keeps `QArray.dtype == jnp.bfloat16` so `P @ V`
+        still outputs `bfloat16`; if wrapping raw `float32` scale buffers via
+        `qwix.QArray(qvalue, scale)` for a `bfloat16` model (including in
+        `lax.scan`/`while_loop` carries), pass `dtype=jnp.bfloat16` so outputs
+        and pytree structures match.
 
 ## How Qwix Accelerates Decode
 

@@ -136,6 +136,10 @@ class EmbeddingTableTest(parameterized.TestCase):
             qarray.QArray(z, jnp.ones((4, 1), jnp.int32)),
             'Unsupported scale dtype',
         ),
+        (
+            qarray.QArray(z, s, dtype=jnp.int32),
+            'Unsupported QArray dtype',
+        ),
     )):
       with self.subTest(idx=idx, pattern=pattern):
         with self.assertRaisesRegex(ValueError, pattern):
@@ -409,6 +413,13 @@ class EmbeddingTableTest(parameterized.TestCase):
       embedding_table.sparsecore_take(asym_qt, ids)
     with self.assertRaisesRegex(ValueError, 'Unsupported scale dtype'):
       embedding_table.sparsecore_take(int_scale_qt, ids)
+    bad_dtype_qt = qarray.QArray(
+        jnp.zeros((32, 16), jnp.int8),
+        jnp.ones((32, 1), jnp.float32),
+        dtype=jnp.int32,
+    )
+    with self.assertRaisesRegex(ValueError, 'Unsupported QArray dtype'):
+      embedding_table.sparsecore_take(bad_dtype_qt, jnp.zeros((0,), jnp.int32))
     with self.assertRaisesRegex(ValueError, 'scale shape'):
       embedding_table.sparsecore_take(subch_qt, ids)
     with self.assertRaisesRegex(ValueError, 'Unsupported qtype'):

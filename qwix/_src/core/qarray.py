@@ -50,6 +50,8 @@ class QArray:
     qtype: The logical type of the qvalue, which could be different from the
       dtype used for storage in qvalue. If None, the qvalue's dtype will be used
       as the logical type.
+    dtype: The logical floating-point dtype of the unquantized / dequantized
+      array. If None, defaults to scale.dtype.
   """
 
   qvalue: jax.Array
@@ -58,11 +60,13 @@ class QArray:
   qtype: jax.typing.DTypeLike = flax.struct.field(
       pytree_node=False, default=None
   )
+  dtype: jax.typing.DTypeLike = flax.struct.field(
+      pytree_node=False, default=None
+  )
 
   # Array-like methods.
   shape = property(lambda self: self.qvalue.shape)
   ndim = property(lambda self: self.qvalue.ndim)
-  dtype = property(lambda self: self.scale.dtype)
   T = property(lambda self: self.transpose())
   mT = property(lambda self: jax.tree.map(lambda x: x.mT, self))  # pylint: disable=invalid-name
 
@@ -90,10 +94,12 @@ class QArray:
   def __post_init__(self):
     if self.qtype is None:
       object.__setattr__(self, 'qtype', self.qvalue.dtype)
+    dtype = self.scale.dtype if self.dtype is None else self.dtype
+    object.__setattr__(self, 'dtype', jnp.dtype(dtype))
 
   def astype(self, dtype: jax.typing.DTypeLike) -> 'QArray':
-    """Cast the dequant type to the given dtype."""
-    return dataclasses.replace(self, scale=self.scale.astype(dtype))
+    """Cast the logical dequantized dtype to the given dtype."""
+    return dataclasses.replace(self, dtype=jnp.dtype(dtype))
 
   def swapaxes(self, axis1: int, axis2: int) -> 'QArray':
     return jax.tree.map(lambda x: x.swapaxes(axis1, axis2), self)
@@ -237,6 +243,8 @@ def validate_qarray(array: QArray):
     raise ValueError(f'{array.qvalue.dtype} is not a valid type for qvalue.')
   if not numerics.should_quantize(array.scale.dtype):
     raise ValueError(f'{array.scale.dtype} is not a valid type for scale.')
+  if not numerics.should_quantize(array.dtype):
+    raise ValueError(f'{array.dtype} is not a valid type for QArray.')
   if array.zero_point is not None:
     if array.zero_point.ndim != array.qvalue.ndim:
       raise ValueError(
@@ -556,28 +564,48 @@ def replace_subnormal_scale(scale: jax.Array) -> jax.Array:
 
 
 def compute_scale_zero_point(
-    calibration: Mapping[str, jax.Array], qtype: jax.typing.DTypeLike
+    calibration: Mapping[str, jax.Array],
+    qtype: jax.typing.DTypeLike,
+    *,
+    scale_dtype: jax.typing.DTypeLike | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
   """Computes the scale and zero_point from the calibration result.
 
   Args:
     calibration: The calibration returned by calibrate().
     qtype: The dtype of the qvalue.
+    scale_dtype: Optional dtype to cast the scale to before replacing
+      subnormal/zero scales and computing zero_point.
 
   Returns:
     A tuple of the scale and zero_point. The zero_point is None in symmetric
     quantization.
   """
+  if scale_dtype is not None:
+    if not numerics.should_quantize(scale_dtype):
+      raise ValueError(f'{scale_dtype} is not a valid type for scale.')
+    calibration = jax.tree.map(
+        lambda x: x.astype(jnp.promote_types(x.dtype, scale_dtype)),
+        calibration,
+    )
+
+  def _finalize_scale(raw_scale: jax.Array) -> jax.Array:
+    if scale_dtype is not None:
+      raw_scale = raw_scale.astype(scale_dtype)
+    return replace_subnormal_scale(raw_scale)
+
   if 'min' in calibration and 'max' in calibration:
     qmin, qmax = numerics.get_asymmetric_bound(qtype)
-    scale = replace_subnormal_scale(
+    scale = _finalize_scale(
         (calibration['max'] - calibration['min']) / (qmax - qmin)
     )
-    zero_point = qmin - calibration['min'] / scale
+    zero_point = qmin - calibration['min'] / scale.astype(
+        calibration['min'].dtype
+    )
     zero_point = numerics.convert_to(zero_point, qtype)
   elif 'absmax' in calibration:
     qmax = numerics.get_symmetric_bound(qtype)
-    scale = replace_subnormal_scale(calibration['absmax'] / qmax)
+    scale = _finalize_scale(calibration['absmax'] / qmax)
     zero_point = None
   else:
     raise ValueError(f'Unsupported calibration: {calibration}')
@@ -678,10 +706,9 @@ def quantize_with_scale_zero_point(
         f' but got {zero_point.shape}.'
     )
 
-  # Ensure that the scale has the same dtype as the fp array, because
-  # dequantize() uses the scale dtype to reconstruct the original array.
+  # Preserve the scale dtype; dequantize() uses array.dtype.
   array_reduced = _get_reduced(array)
-  scale = _align_reduced(scale.astype(array.dtype), array_reduced)
+  scale = _align_reduced(scale, array_reduced)
   if zero_point is not None:
     zero_point = _align_reduced(zero_point, array_reduced)
 
@@ -695,13 +722,20 @@ def quantize_with_scale_zero_point(
         jnp.add, qvalue, zero_point.astype(qvalue.dtype)
     )
   qvalue = numerics.convert_to(qvalue, qtype, noise_fn)
-  return QArray(qvalue, scale, zero_point, qtype)
+  return QArray(qvalue, scale, zero_point, qtype, dtype=array.dtype)
 
 
-def quantize(array: jax.Array, how: HowToQuantize) -> QArray:
+def quantize(
+    array: jax.Array,
+    how: HowToQuantize,
+    *,
+    scale_dtype: jax.typing.DTypeLike | None = None,
+) -> QArray:
   """Quantizes an array using a dynamic range."""
   calibration = calibrate(array, how)
-  scale, zero_point = compute_scale_zero_point(calibration, how.qtype)
+  scale, zero_point = compute_scale_zero_point(
+      calibration, how.qtype, scale_dtype=scale_dtype
+  )
   return quantize_with_scale_zero_point(
       array, how.qtype, scale, zero_point, how.noise_fn
   )
@@ -732,9 +766,9 @@ def quantize_api(
       tile size will be round(axis_size * tile_size).
     calibration_method: The calibration method to use. The format is
       "<method>[,<args>]", e.g. "absmax" or "fixed,-10,10".
-    scale_dtype: The dtype of the scale. If not given, the dtype will be the
-      same as the array's dtype. Note that the scale's dtype decides the
-      dequantized array's dtype.
+    scale_dtype: The dtype of the scale. If not given, the scale dtype will be
+      the same as the array's dtype. Does not override the returned
+      QArray.dtype, which remains array.dtype.
 
   Returns:
     The quantized array.
@@ -746,10 +780,7 @@ def quantize_api(
       tiled_axes=tiled_axes or {},
       calibration_method=calibration_method,
   )
-  qarray = quantize(array, how)
-  if scale_dtype is not None:
-    qarray = dataclasses.replace(qarray, scale=qarray.scale.astype(scale_dtype))
-  return qarray
+  return quantize(array, how, scale_dtype=scale_dtype)
 
 
 def dequantize(array: QArray) -> jax.Array:
@@ -759,16 +790,21 @@ def dequantize(array: QArray) -> jax.Array:
     array: The quantized array to dequantize.
 
   Returns:
-    The dequantized array, whose dtype is the same as the scale's dtype.
+    The dequantized array, whose dtype is array.dtype.
   """
   validate_qarray(array)
-  qvalue = numerics.convert_from(array.qvalue, array.qtype)
-  qvalue = qvalue.astype(array.scale.dtype)
+  compute_dtype = jnp.promote_types(array.dtype, array.scale.dtype)
+  qvalue = numerics.convert_from(array.qvalue, array.qtype).astype(
+      compute_dtype
+  )
+  scale = array.scale.astype(compute_dtype)
   if array.zero_point is not None:
     qvalue = call_with_generic_broadcast(
-        jnp.subtract, qvalue, array.zero_point.astype(qvalue.dtype)
+        jnp.subtract, qvalue, array.zero_point.astype(compute_dtype)
     )
-  return call_with_generic_broadcast(jnp.multiply, qvalue, array.scale)
+  return call_with_generic_broadcast(jnp.multiply, qvalue, scale).astype(
+      array.dtype
+  )
 
 
 def clip_to_calibration(
@@ -875,11 +911,12 @@ def get_accumulator_and_result_type(
   Returns:
     A tuple of the accumulator type and the result type.
   """
-  qvalue_dtypes, dequant_dtypes = [], []
+  qvalue_dtypes, dequant_dtypes, scale_dtypes = [], [], []
   for arg in args:
     if isinstance(arg, QArray):
       qvalue_dtypes.append(arg.qvalue.dtype)  # note qtype can be different.
-      dequant_dtypes.append(arg.scale.dtype)
+      dequant_dtypes.append(jnp.dtype(arg.dtype))
+      scale_dtypes.append(arg.scale.dtype)
     else:
       qvalue_dtypes.append(arg.dtype)
       dequant_dtypes.append(arg.dtype)
@@ -894,9 +931,14 @@ def get_accumulator_and_result_type(
         dequant_dtypes[i] = jnp.int32 if 'int' in t.name else jnp.bfloat16
     result_type = jnp.result_type(*dequant_dtypes)
 
-  # Accumulator type should be the same as result type except for int x int.
-  accumulator_type = result_type
+  # Keep accumulator at promote_types(result_type, *scale_dtypes) so narrow
+  # dequant dtypes with wider scales accumulate in scale precision before
+  # casting to result_type (except int x int -> int32).
   if all('int' in t.name for t in qvalue_dtypes):
     accumulator_type = jnp.int32
+  elif scale_dtypes:
+    accumulator_type = jnp.result_type(result_type, *scale_dtypes)
+  else:
+    accumulator_type = result_type
 
   return accumulator_type, result_type

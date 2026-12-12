@@ -507,7 +507,7 @@ def _get_or_create_lora_params(
 
   # Get the dtype, boxed param, and (optional) sharding from the original param.
   if isinstance(param, boxed_param.WithAux):
-    lora_dtype = flax_util.unbox(param.array.scale).dtype
+    lora_dtype = param.array.dtype
     boxed = param.array.qvalue
     sharding = get_canonical_pspec(boxed)
   else:  # base model is not quantized.
