@@ -10,6 +10,7 @@
 
 get_started.md
 basics.md
+mxfp.md
 qt.md
 ptq.md
 kv_cache.md
