@@ -83,6 +83,32 @@ class GptqCoreTest(parameterized.TestCase):
     logging.info("matmul loss rtn: %s vs. gptq: %s", mse_rtn, mse_gptq)
     self.assertGreater(mse_rtn, mse_gptq)
 
+  def test_compute_hessian_bfloat16_input(self):
+    """A bfloat16 input gives a float32 Hessian that GPTQ can factorize."""
+    d = 256
+    x = jax.random.t(jax.random.key(0), 4.0, (d, 2 * d), jnp.float32)
+    # A few outlier channels, then an orthogonal rotation that spreads them
+    # over all inputs (as rotation-based quantization recipes do).
+    x = x.at[:4].multiply(100.0)
+    q, _ = jnp.linalg.qr(jax.random.normal(jax.random.key(1), (d, d)))
+    x = (q @ x).astype(jnp.bfloat16)
+
+    h = gptq_core.compute_hessian(x)
+    self.assertEqual(h.dtype, jnp.float32)
+    h_ref = gptq_core.compute_hessian(x.astype(jnp.float32))
+    rel_err = jnp.linalg.norm(h - h_ref) / jnp.linalg.norm(h_ref)
+    self.assertLess(float(rel_err), 1e-5)
+
+    w = jax.nn.initializers.lecun_normal()(
+        jax.random.key(2), (32, d), jnp.float32
+    )
+    how = qarray.HowToQuantize(
+        qtype=jnp.int4, channelwise_axes=[0], tiled_axes={1: 128}
+    )
+    w_q, _ = gptq_core.quantize_weight(w, h, how)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(w_q.scale))))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(qarray.dequantize(w_q)))))
+
   def test_quantize_weight_defaults_to_per_channel(self):
     """Test GPTQ produces valid QArray when columns isn't divisible by rows."""
     # Shape where columns (453) is not divisible by rows (256), ensures
