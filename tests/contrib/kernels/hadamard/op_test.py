@@ -14,6 +14,7 @@
 
 """Tests for `qwix.contrib.kernels.hadamard` (XLA and Pallas TPU)."""
 
+import dataclasses
 import functools
 from unittest import mock
 
@@ -27,6 +28,7 @@ from qwix._src.core import dot_general
 from qwix._src.core import dot_general_qt
 from qwix._src.core import einsum as qwix_einsum
 from qwix._src.core import qarray
+from qwix._src.core import sparsity
 from qwix.contrib.kernels import hadamard as hk
 from qwix.contrib.kernels.hadamard import kernel
 from qwix.contrib.kernels.hadamard import op
@@ -506,6 +508,63 @@ class OpTest(parameterized.TestCase):
         (out_remat, *grads_remat), (out_direct, *grads_direct)
     ):
       self.assertLess(_rel_l2_error(actual, expected), 1e-3)
+
+  @parameterized.parameters("lhs_sparsity", "rhs_sparsity")
+  def test_hadamard_dot_general_qt_sparsity_falls_back(self, sparsity_field):
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(61), 4)
+    lhs = jax.random.normal(k0, (64, 128), dtype=jnp.bfloat16) + 1.0
+    rhs = jax.random.normal(k1, (128, 32), dtype=jnp.bfloat16) + 1.0
+    dout = jax.random.normal(k2, (64, 32), dtype=jnp.bfloat16)
+    signs = hk.random_signs(k3, 128, dtype=jnp.bfloat16)
+    dnums = (((1,), (0,)), ((), ()))
+
+    base_cfg = dot_general_qt.DotGeneralQtConfig(
+        lhs_qtype="int8",
+        rhs_qtype="int8",
+        dlhs_grad_qtype="int8",
+        drhs_grad_qtype="int8",
+        use_original_residuals=False,
+        tile_size=None,
+        lhs_calibration_method="absmax",
+    )
+    self.assertTrue(op._can_fuse_lhs_quantize_in_qt(lhs, base_cfg))
+
+    sparse_cfg = dataclasses.replace(base_cfg, **{sparsity_field: "1:4"})
+    self.assertFalse(op._can_fuse_lhs_quantize_in_qt(lhs, sparse_cfg))
+
+    def loss_via_hadamard(a, w):
+      out = hk.hadamard_dot_general_qt(
+          a, w, dnums, sparse_cfg, signs=signs, implementation="xla"
+      )
+      return jnp.sum(out.astype(jnp.float32) * dout.astype(jnp.float32)), out
+
+    def loss_composed_ref(a, w):
+      a_rot = hk.hadamard_rotate(a, signs=signs, axis=1, implementation="xla")
+      out = dot_general_qt.dot_general_qt(a_rot, w, dnums, sparse_cfg)
+      return jnp.sum(out.astype(jnp.float32) * dout.astype(jnp.float32)), out
+
+    with mock.patch.object(
+        op, "_hadamard_qt", wraps=op._hadamard_qt
+    ) as mock_fused:
+      (_, out_h), (dlhs_h, drhs_h) = jax.jit(
+          jax.value_and_grad(loss_via_hadamard, argnums=(0, 1), has_aux=True)
+      )(lhs, rhs)
+    mock_fused.assert_not_called()
+
+    (_, out_ref), (dlhs_ref, drhs_ref) = jax.jit(
+        jax.value_and_grad(loss_composed_ref, argnums=(0, 1), has_aux=True)
+    )(lhs, rhs)
+    self.assertTrue(jnp.array_equal(out_h, out_ref))
+    self.assertTrue(jnp.array_equal(dlhs_h, dlhs_ref))
+    self.assertTrue(jnp.array_equal(drhs_h, drhs_ref))
+    if sparsity_field == "rhs_sparsity":
+      mask = sparsity.get_sparsity_mask(rhs, 1, 4, axis=0)
+      self.assertTrue(jnp.all(drhs_h[~mask] == 0.0))
+    else:
+      out_dense = hk.hadamard_dot_general_qt(
+          lhs, rhs, dnums, base_cfg, signs=signs, implementation="xla"
+      )
+      self.assertFalse(jnp.array_equal(out_h, out_dense))
 
 
 class PallasKernelTest(parameterized.TestCase):

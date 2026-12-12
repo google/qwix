@@ -18,6 +18,7 @@ import dataclasses
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax
 from jax import numpy as jnp
 import numpy as np
 from qwix._src.core import sparsity
@@ -772,6 +773,145 @@ class StructuredSparsityTest(parameterized.TestCase):
   def test_parse_structured_sparsity_out_of_range(self):
     with self.assertRaisesRegex(ValueError, '0 < n < m <= 4'):
       sparsity.parse_structured_sparsity('1:5')
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='2d_axis0_1_4',
+          shape=(8, 6),
+          n=1,
+          m=4,
+          contracting_dims=(0,),
+          expected_axis=0,
+      ),
+      dict(
+          testcase_name='2d_axis1_2_4',
+          shape=(6, 8),
+          n=2,
+          m=4,
+          contracting_dims=(1,),
+          expected_axis=1,
+      ),
+      dict(
+          testcase_name='2d_negative_axis_1_4',
+          shape=(8, 6),
+          n=1,
+          m=4,
+          contracting_dims=(-2,),
+          expected_axis=0,
+      ),
+      dict(
+          testcase_name='3d_unsorted_multi_axis_1_4',
+          shape=(4, 8, 6),
+          n=1,
+          m=4,
+          contracting_dims=(1, 0),
+          expected_axis=1,
+      ),
+      dict(
+          testcase_name='3d_negative_multi_axis_2_4',
+          shape=(4, 8, 6),
+          n=2,
+          m=4,
+          contracting_dims=(-3, -2),
+          expected_axis=1,
+      ),
+  )
+  def test_mask_along_contracting_axis(
+      self, shape, n, m, contracting_dims, expected_axis
+  ):
+    x = jax.random.normal(jax.random.key(0), shape, jnp.float32) + 2.0
+    spec = f'{n}:{m}'
+    expected_mask = sparsity.get_sparsity_mask(
+        x, n_sparsity=n, m_sparsity=m, axis=expected_axis
+    )
+    expected = jnp.where(expected_mask, x, jnp.zeros_like(x))
+
+    masked = sparsity.mask_along_contracting_axis(x, spec, contracting_dims)
+    np.testing.assert_array_equal(masked, expected)
+
+    grad_fn = jax.jit(
+        jax.grad(
+            lambda arr: jnp.sum(
+                sparsity.mask_along_contracting_axis(
+                    arr, spec, contracting_dims
+                )
+            )
+        )
+    )
+    grad = grad_fn(x)
+    np.testing.assert_array_equal(grad, expected_mask.astype(jnp.float32))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='invalid_spec',
+          shape=(8, 4),
+          spec='1:5',
+          contracting_dims=(0,),
+          error_regex='0 < n < m <= 4',
+      ),
+      dict(
+          testcase_name='non_string_spec',
+          shape=(8, 4),
+          spec=64,
+          contracting_dims=(0,),
+          error_regex="as an 'N:M' string",
+      ),
+      dict(
+          testcase_name='rank_1',
+          shape=(8,),
+          spec='1:4',
+          contracting_dims=(0,),
+          error_regex='rank >= 2',
+      ),
+      dict(
+          testcase_name='empty_contracting_dims',
+          shape=(8, 4),
+          spec='1:4',
+          contracting_dims=(),
+          error_regex='contracting axis',
+      ),
+      dict(
+          testcase_name='zero_size_dim0',
+          shape=(0, 4),
+          spec='1:4',
+          contracting_dims=(0,),
+          error_regex='non-empty dimensions',
+      ),
+      dict(
+          testcase_name='zero_size_dim1',
+          shape=(4, 0),
+          spec='1:4',
+          contracting_dims=(0,),
+          error_regex='non-empty dimensions',
+      ),
+      dict(
+          testcase_name='out_of_range_pos',
+          shape=(8, 4),
+          spec='1:4',
+          contracting_dims=(2,),
+          error_regex='out of range',
+      ),
+      dict(
+          testcase_name='out_of_range_neg',
+          shape=(8, 4),
+          spec='1:4',
+          contracting_dims=(-3,),
+          error_regex='out of range',
+      ),
+      dict(
+          testcase_name='not_divisible',
+          shape=(6, 4),
+          spec='1:4',
+          contracting_dims=(0,),
+          error_regex=r'not divisible by M\*stride=4',
+      ),
+  )
+  def test_mask_along_contracting_axis_errors(
+      self, shape, spec, contracting_dims, error_regex
+  ):
+    x = jnp.ones(shape, dtype=jnp.float32)
+    with self.assertRaisesRegex(ValueError, error_regex):
+      sparsity.mask_along_contracting_axis(x, spec, contracting_dims)
 
 
 if __name__ == '__main__':

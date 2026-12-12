@@ -1234,6 +1234,387 @@ class DotGeneralQtTest(parameterized.TestCase):
     )
     self.assertEqual(out_bf16.dtype, jnp.bfloat16)
 
+  @parameterized.product(
+      side=('lhs', 'rhs'),
+      sp_spec=((1, 4), (2, 4)),
+      bwd_qtype=(None, jnp.float8_e4m3fn),
+  )
+  def test_structured_sparsity_fwd_and_bwd(self, side, sp_spec, bwd_qtype):
+    n, m = sp_spec
+    spec = f'{n}:{m}'
+    lhs = jax.random.normal(jax.random.key(0), (4, 8), jnp.float32) + 2.0
+    rhs = jax.random.normal(jax.random.key(1), (8, 6), jnp.float32) + 2.0
+    dout = jax.random.normal(jax.random.key(2), (4, 6), jnp.float32)
+    dnums = (((1,), (0,)), ((), ()))
+
+    base_cfg = dot_general_qt.DotGeneralQtConfig(
+        lhs_qtype=jnp.float8_e4m3fn,
+        rhs_qtype=jnp.float8_e4m3fn,
+        dlhs_grad_qtype=bwd_qtype,
+        drhs_grad_qtype=bwd_qtype,
+    )
+    sparse_cfg = dataclasses.replace(
+        base_cfg,
+        lhs_sparsity=spec if side == 'lhs' else None,
+        rhs_sparsity=spec if side == 'rhs' else None,
+    )
+
+    def loss_fn(l, r, cfg):
+      out = dot_general_qt.dot_general_qt(l, r, dnums, cfg)
+      return jnp.sum(out * dout), out
+
+    (_, out_sp), (dlhs_sp, drhs_sp) = jax.jit(
+        jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True),
+        static_argnums=(2,),
+    )(lhs, rhs, sparse_cfg)
+
+    if side == 'lhs':
+      mask = sparsity.get_sparsity_mask(lhs, n, m, axis=1)
+      ref_lhs = jnp.where(mask, lhs, jnp.zeros_like(lhs))
+      ref_rhs = rhs
+    else:
+      mask = sparsity.get_sparsity_mask(rhs, n, m, axis=0)
+      ref_lhs = lhs
+      ref_rhs = jnp.where(mask, rhs, jnp.zeros_like(rhs))
+
+    (_, out_ref), (dlhs_ref, drhs_ref) = jax.jit(
+        jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True),
+        static_argnums=(2,),
+    )(ref_lhs, ref_rhs, base_cfg)
+
+    self.assertTrue(jnp.array_equal(out_sp, out_ref))
+    if side == 'lhs':
+      self.assertTrue(jnp.all(dlhs_sp[~mask] == 0.0))
+      self.assertTrue(jnp.any(dlhs_sp[mask] != 0.0))
+      self.assertTrue(jnp.array_equal(dlhs_sp, jnp.where(mask, dlhs_ref, 0.0)))
+      self.assertTrue(jnp.array_equal(drhs_sp, drhs_ref))
+    else:
+      self.assertTrue(jnp.all(drhs_sp[~mask] == 0.0))
+      self.assertTrue(jnp.any(drhs_sp[mask] != 0.0))
+      self.assertTrue(jnp.array_equal(dlhs_sp, dlhs_ref))
+      self.assertTrue(jnp.array_equal(drhs_sp, jnp.where(mask, drhs_ref, 0.0)))
+
+  def test_structured_sparsity_pre_calibration_and_original_residuals(self):
+    lhs = jax.random.normal(jax.random.key(0), (4, 8), jnp.float32) + 2.0
+    rhs = jax.random.normal(jax.random.key(1), (8, 6), jnp.float32) + 2.0
+    dout = jax.random.normal(jax.random.key(2), (4, 6), jnp.float32)
+    dnums = (((1,), (0,)), ((), ()))
+
+    def loss_fn(l, r, cfg):
+      out = dot_general_qt.dot_general_qt(l, r, dnums, cfg)
+      return jnp.sum(out * dout), out
+
+    for side in ('lhs', 'rhs'):
+      with self.subTest(side=side):
+        base_cfg = dot_general_qt.DotGeneralQtConfig(
+            lhs_qtype=jnp.float8_e4m3fn,
+            rhs_qtype=jnp.float8_e4m3fn,
+            lhs_calibration_method='rms,2.0' if side == 'lhs' else 'absmax',
+            rhs_calibration_method='rms,2.0' if side == 'rhs' else 'absmax',
+            use_original_residuals=True,
+        )
+        sparse_cfg = dataclasses.replace(
+            base_cfg,
+            lhs_sparsity='1:4' if side == 'lhs' else None,
+            rhs_sparsity='1:4' if side == 'rhs' else None,
+        )
+        (_, out_sp), (dlhs_sp, drhs_sp) = jax.jit(
+            jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True),
+            static_argnums=(2,),
+        )(lhs, rhs, sparse_cfg)
+
+        if side == 'lhs':
+          mask = sparsity.get_sparsity_mask(lhs, 1, 4, axis=1)
+          ref_lhs = jnp.where(mask, lhs, jnp.zeros_like(lhs))
+          ref_rhs = rhs
+        else:
+          mask = sparsity.get_sparsity_mask(rhs, 1, 4, axis=0)
+          ref_lhs = lhs
+          ref_rhs = jnp.where(mask, rhs, jnp.zeros_like(rhs))
+
+        (_, out_ref), (dlhs_ref, drhs_ref) = jax.jit(
+            jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True),
+            static_argnums=(2,),
+        )(ref_lhs, ref_rhs, base_cfg)
+
+        # Verify calibration uses the masked operand rather than the unmasked
+        # one (under rms, zeroing 3/4 of entries strictly changes the scale).
+        lhs_cal_unmasked = dot_general_qt.calibrate_operand(
+            lhs,
+            for_lhs=True,
+            dimension_numbers=dnums,
+            ndims=(lhs.ndim, rhs.ndim),
+            config=base_cfg,
+        )
+        rhs_cal_unmasked = dot_general_qt.calibrate_operand(
+            rhs,
+            for_lhs=False,
+            dimension_numbers=dnums,
+            ndims=(lhs.ndim, rhs.ndim),
+            config=base_cfg,
+        )
+        out_post_cal = dot_general_qt.dot_general_qt_fwd_bwd(
+            ref_lhs,
+            ref_rhs,
+            lhs_cal_unmasked,
+            rhs_cal_unmasked,
+            dnums,
+            base_cfg,
+        )
+
+        self.assertTrue(jnp.array_equal(out_sp, out_ref))
+        self.assertFalse(jnp.array_equal(out_sp, out_post_cal))
+        if side == 'lhs':
+          self.assertTrue(jnp.any(dlhs_sp[mask] != 0.0))
+          self.assertTrue(
+              jnp.array_equal(dlhs_sp, jnp.where(mask, dlhs_ref, 0.0))
+          )
+          self.assertTrue(jnp.array_equal(drhs_sp, drhs_ref))
+        else:
+          self.assertTrue(jnp.any(drhs_sp[mask] != 0.0))
+          self.assertTrue(jnp.array_equal(dlhs_sp, dlhs_ref))
+          self.assertTrue(
+              jnp.array_equal(drhs_sp, jnp.where(mask, drhs_ref, 0.0))
+          )
+
+  def test_structured_sparsity_multi_axis_unsorted_contracting_dims(self):
+    lhs = jax.random.normal(jax.random.key(0), (2, 3, 4, 8), jnp.float32) + 2.0
+    rhs = jax.random.normal(jax.random.key(1), (4, 8, 6), jnp.float32) + 2.0
+    # Unsorted contracting dims mimic jnp.einsum('btnh,nhd->btd', lhs, rhs).
+    dnums = (((3, 2), (1, 0)), ((), ()))
+    base_cfg = dot_general_qt.DotGeneralQtConfig(
+        lhs_qtype=jnp.float8_e4m3fn,
+        rhs_qtype=jnp.float8_e4m3fn,
+    )
+    sparse_cfg = dataclasses.replace(base_cfg, rhs_sparsity='1:4')
+
+    mask = sparsity.get_sparsity_mask(rhs, 1, 4, axis=1)
+    rhs_masked = jnp.where(mask, rhs, jnp.zeros_like(rhs))
+    out_sp = dot_general_qt.dot_general_qt(lhs, rhs, dnums, sparse_cfg)
+    out_ref = dot_general_qt.dot_general_qt(lhs, rhs_masked, dnums, base_cfg)
+    self.assertTrue(jnp.array_equal(out_sp, out_ref))
+
+    drhs = jax.grad(
+        lambda r: jnp.sum(
+            dot_general_qt.dot_general_qt(lhs, r, dnums, sparse_cfg)
+        )
+    )(rhs)
+    self.assertTrue(jnp.all(drhs[~mask] == 0.0))
+
+  def test_structured_sparsity_errors(self):
+    lhs = jnp.ones((4, 8), jnp.float32)
+    rhs = jnp.ones((8, 6), jnp.float32)
+    dnums = (((1,), (0,)), ((), ()))
+    legacy_rule = sparsity.SparsityRule(
+        weight_sparsity_n=2, weight_sparsity_m=4
+    )
+
+    for side in ('lhs_sparsity', 'rhs_sparsity'):
+      with self.subTest(side=side):
+        for bad_spec, err_re in (
+            ('1:5', '0 < n < m <= 4'),
+            (64, "as an 'N:M' string"),
+        ):
+          with self.subTest(bad_spec=bad_spec):
+            with self.assertRaisesRegex(ValueError, err_re):
+              dot_general_qt.DotGeneralQtConfig(
+                  lhs_qtype=jnp.float8_e4m3fn,
+                  rhs_qtype=jnp.float8_e4m3fn,
+                  # Intentional non-str input to verify runtime validation.
+                  **{side: bad_spec},  # pyrefly: ignore[bad-argument-type]
+              )
+
+        with self.assertRaisesRegex(ValueError, 'Cannot set both'):
+          dot_general_qt.DotGeneralQtConfig(
+              lhs_qtype=jnp.float8_e4m3fn,
+              rhs_qtype=jnp.float8_e4m3fn,
+              sparsity_rule=legacy_rule,
+              **{side: '1:4'},
+          )
+
+        fwd_cfg = dot_general_qt.DotGeneralQtConfig(
+            lhs_qtype=jnp.float8_e4m3fn,
+            rhs_qtype=jnp.float8_e4m3fn,
+            use_original_residuals=True,
+            **{side: '1:4'},
+        )
+        with self.assertRaisesRegex(ValueError, 'dot_general_qt_fwd'):
+          dot_general_qt.dot_general_qt_fwd(
+              lhs, rhs, None, None, dnums, fwd_cfg
+          )
+        with self.assertRaisesRegex(ValueError, 'dot_general_qt_fwd'):
+          dot_general_qt.dot_general_qt_fwd_bwd(
+              lhs, rhs, None, None, dnums, fwd_cfg
+          )
+        # Sparsity guard must run before `_check_caller_quantized`.
+        q_lhs = qarray.quantize_api(
+            lhs, jnp.float8_e4m3fn, channelwise_axes=(0,)
+        )
+        with self.assertRaisesRegex(ValueError, 'dot_general_qt_fwd'):
+          dot_general_qt.dot_general_qt_fwd(
+              q_lhs, rhs, None, None, dnums, fwd_cfg
+          )
+
+  def test_structured_sparsity_explicit_sharding_grad_and_vmap(self):
+    num_devices = min(len(jax.devices()), 2)
+    mesh = jax.make_mesh(
+        (num_devices,),
+        ('x',),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        devices=jax.devices()[:num_devices],
+    )
+    pspec = jax.sharding.PartitionSpec
+    dnums = (((1,), (0,)), ((), ()))
+
+    lhs_raw = jax.random.normal(jax.random.key(0), (4, 8), jnp.float32) + 2.0
+    rhs_raw = jax.random.normal(jax.random.key(1), (8, 6), jnp.float32) + 2.0
+    mask = sparsity.get_sparsity_mask(rhs_raw, 1, 4, axis=0)
+    cfg_unsharded = dot_general_qt.DotGeneralQtConfig(
+        lhs_qtype=jnp.float8_e4m3fn,
+        rhs_qtype=jnp.float8_e4m3fn,
+        dlhs_grad_qtype=jnp.float8_e4m3fn,
+        drhs_grad_qtype=jnp.float8_e4m3fn,
+        rhs_sparsity='1:4',
+    )
+    cfg_explicit = dataclasses.replace(
+        cfg_unsharded, out_sharding=pspec('x', None)
+    )
+
+    def loss_fn(l, r, cfg):
+      return jnp.sum(dot_general_qt.dot_general_qt(l, r, dnums, cfg))
+
+    dlhs_ref, drhs_ref = jax.grad(loss_fn, argnums=(0, 1))(
+        lhs_raw, rhs_raw, cfg_unsharded
+    )
+    out_ref_0 = dot_general_qt.dot_general_qt(
+        lhs_raw, rhs_raw, dnums, cfg_unsharded
+    )
+    out_ref_vm = jnp.stack([
+        out_ref_0,
+        dot_general_qt.dot_general_qt(
+            lhs_raw * 0.5, rhs_raw, dnums, cfg_unsharded
+        ),
+    ])
+    out_ref_vm_both = jnp.stack([
+        out_ref_0,
+        dot_general_qt.dot_general_qt(
+            lhs_raw * 0.5, rhs_raw * 0.5, dnums, cfg_unsharded
+        ),
+    ])
+
+    with jax.set_mesh(mesh):
+      lhs_sharded = jax.device_put(lhs_raw, pspec('x', None))
+      rhs_reduced = jax.device_put(rhs_raw, pspec(None, None, reduced={'x'}))
+      dlhs_red, drhs_red = jax.grad(loss_fn, argnums=(0, 1))(
+          lhs_sharded, rhs_reduced, cfg_explicit
+      )
+      self.assertEqual(dlhs_red.sharding.spec, pspec('x', None))
+      self.assertEqual(
+          drhs_red.sharding.spec, pspec(None, None, unreduced={'x'})
+      )
+      drhs_resolved = jax.sharding.reshard(drhs_red, pspec(None, None))
+      self.assertTrue(jnp.all(drhs_resolved[~mask] == 0.0))
+      # Sharded vs unsharded FP8 contractions differ by ~1 ULP in float32.
+      self.assertTrue(jnp.allclose(dlhs_red, dlhs_ref, rtol=1e-5, atol=1e-5))
+      self.assertTrue(
+          jnp.allclose(drhs_resolved, drhs_ref, rtol=1e-5, atol=1e-5)
+      )
+
+      # Sharded contracting axis with shard size divisible by m=4 (8 / 2 = 4).
+      rhs_k_sharded = jax.device_put(rhs_raw, pspec('x', None))
+      dlhs_k, drhs_k = jax.grad(loss_fn, argnums=(0, 1))(
+          lhs_sharded, rhs_k_sharded, cfg_explicit
+      )
+      self.assertEqual(dlhs_k.sharding.spec, pspec('x', None))
+      self.assertEqual(drhs_k.sharding.spec, pspec('x', None))
+      drhs_k_resolved = jax.sharding.reshard(drhs_k, pspec(None, None))
+      self.assertTrue(jnp.all(drhs_k_resolved[~mask] == 0.0))
+      self.assertTrue(jnp.allclose(dlhs_k, dlhs_ref, rtol=1e-5, atol=1e-5))
+      self.assertTrue(
+          jnp.allclose(drhs_k_resolved, drhs_ref, rtol=1e-5, atol=1e-5)
+      )
+
+      # vmap over explicit mesh (unmapped weight and mapped weight).
+      lhs_batched = jax.device_put(
+          jnp.stack([lhs_raw, lhs_raw * 0.5]), pspec(None, 'x', None)
+      )
+      vmap_unmapped = jax.jit(
+          jax.vmap(
+              lambda l, r: dot_general_qt.dot_general_qt(
+                  l, r, dnums, cfg_explicit
+              ),
+              in_axes=(0, None),
+          )
+      )
+      out_vm = vmap_unmapped(lhs_batched, rhs_k_sharded)
+      self.assertEqual(out_vm.shape, (2, 4, 6))
+      out_vm_resolved = jax.sharding.reshard(out_vm, pspec(None, None, None))
+      self.assertTrue(
+          jnp.allclose(out_vm_resolved, out_ref_vm, rtol=1e-5, atol=1e-5)
+      )
+
+      rhs_batched = jax.device_put(
+          jnp.stack([rhs_raw, rhs_raw * 0.5]), pspec(None, 'x', None)
+      )
+      vmap_mapped = jax.jit(
+          jax.vmap(
+              lambda l, r: dot_general_qt.dot_general_qt(
+                  l, r, dnums, cfg_explicit
+              ),
+              in_axes=(0, 0),
+          )
+      )
+      out_vm_both = vmap_mapped(lhs_batched, rhs_batched)
+      self.assertEqual(out_vm_both.shape, (2, 4, 6))
+      out_vm_both_resolved = jax.sharding.reshard(
+          out_vm_both, pspec(None, None, None)
+      )
+      self.assertTrue(
+          jnp.allclose(
+              out_vm_both_resolved, out_ref_vm_both, rtol=1e-5, atol=1e-5
+          )
+      )
+
+      if num_devices >= 2:
+        # Partial-group shard along contracting axis (4 / 2 = 2, not div by 4).
+        lhs_small = jax.device_put(jnp.ones((4, 4)), pspec('x', None))
+        rhs_bad = jax.device_put(jnp.ones((4, 6)), pspec('x', None))
+        with self.assertRaisesRegex(
+            ValueError, 'Shard size 2 along sparse axis'
+        ):
+          dot_general_qt.dot_general_qt(lhs_small, rhs_bad, dnums, cfg_explicit)
+        lhs_small_b = jax.device_put(
+            jnp.ones((2, 4, 4)), pspec(None, 'x', None)
+        )
+        rhs_bad_b = jax.device_put(jnp.ones((2, 4, 6)), pspec(None, 'x', None))
+        with self.assertRaisesRegex(
+            ValueError, 'Shard size 2 along sparse axis'
+        ):
+          vmap_mapped(lhs_small_b, rhs_bad_b)
+
+    # Concrete AxisType.Auto array with shard size 2 is allowed (XLA can reshard
+    # dense jnp.where).
+    if num_devices >= 2:
+      auto_sharding = jax.sharding.NamedSharding(
+          jax.sharding.Mesh(jax.devices()[:num_devices], ('x',)),
+          pspec('x', None),
+      )
+      ones_lhs = jnp.ones((4, 4), jnp.float32)
+      ones_rhs = jnp.ones((4, 6), jnp.float32)
+      out_auto_ref = dot_general_qt.dot_general_qt(
+          ones_lhs, ones_rhs, dnums, cfg_unsharded
+      )
+      out_auto = dot_general_qt.dot_general_qt(
+          ones_lhs,
+          jax.device_put(ones_rhs, auto_sharding),
+          dnums,
+          cfg_unsharded,
+      )
+      self.assertEqual(out_auto.shape, (4, 6))
+      # 1:4 sparsity keeps 1 of 4 ones per group, so dot product is 1.0 (not 4).
+      self.assertTrue(jnp.allclose(out_auto, out_auto_ref, atol=1e-6))
+      self.assertTrue(jnp.allclose(out_auto, jnp.ones((4, 6)), atol=1e-6))
+
 
 if __name__ == '__main__':
   absltest.main()
