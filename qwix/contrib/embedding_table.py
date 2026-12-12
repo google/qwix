@@ -139,6 +139,11 @@ def _validate_qtable(qtable: qarray.QArray) -> tuple[int, int, bool]:
     raise ValueError(
         f'Unsupported scale dtype {scale_dtype}; expected floating point.'
     )
+  dtype = jnp.dtype(qtable.dtype)
+  if not numerics.should_quantize(dtype):
+    raise ValueError(
+        f'Unsupported QArray dtype {dtype}; expected floating point.'
+    )
   if qtable.scale.shape not in ((1, 1), (num_rows, 1)):
     raise ValueError(
         f'Expected scale shape (1, 1) or ({num_rows}, 1); got '
@@ -424,7 +429,7 @@ def sparsecore_take(
   if isinstance(table, qarray.QArray):
     num_rows, dim, per_row_scale = _validate_qtable(table)
     if indices_arr.size == 0:
-      return jnp.zeros((*indices_arr.shape, dim), dtype=table.scale.dtype)
+      return jnp.zeros((*indices_arr.shape, dim), dtype=table.dtype)
     in_bounds, oob = take._prepare_indices(  # pylint: disable=protected-access
         indices_arr, num_rows, mode
     )
@@ -443,6 +448,7 @@ def sparsecore_take(
             codes.reshape((*in_bounds.shape, dim)),
             scale_rows,
             qtype=table.qtype,
+            dtype=table.dtype,
         )
     )
   else:

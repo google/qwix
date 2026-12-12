@@ -333,7 +333,8 @@ class QArrayTest(parameterized.TestCase):
 
     with self.subTest('astype'):
       astype_array = q_array.astype(jnp.float32)
-      self.assertEqual(astype_array.scale.dtype, jnp.float32)
+      self.assertEqual(astype_array.dtype, jnp.float32)
+      self.assertEqual(astype_array.scale.dtype, jnp.bfloat16)
 
   @parameterized.named_parameters(
       ('absmax_default', 'absmax', True),
@@ -474,7 +475,10 @@ class QArrayTest(parameterized.TestCase):
     # (reproduce NaN by monkeypatching to disable safety check)
     original_compute = qarray.compute_scale_zero_point
 
-    def unsafe_compute_scale_zero_point(calibration, qtype):
+    def unsafe_compute_scale_zero_point(
+        calibration, qtype, *, scale_dtype=None
+    ):
+      del scale_dtype
       if 'min' in calibration and 'max' in calibration:
         qmin, qmax = numerics.get_asymmetric_bound(qtype)
         scale = (calibration['max'] - calibration['min']) / (qmax - qmin)
@@ -827,6 +831,267 @@ class QArrayTest(parameterized.TestCase):
             g_unreduced, w, calibration, how.calibration_method
         )
         self.assertEqual(clipped.sharding.spec.unreduced, frozenset({'x'}))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='default_from_bf16_scale',
+          scale_dtype=jnp.bfloat16,
+          explicit_dtype=None,
+          expected_dtype=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='default_from_f32_scale',
+          scale_dtype=jnp.float32,
+          explicit_dtype=None,
+          expected_dtype=jnp.float32,
+      ),
+      dict(
+          testcase_name='explicit_bf16_with_f32_scale',
+          scale_dtype=jnp.float32,
+          explicit_dtype=jnp.bfloat16,
+          expected_dtype=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='explicit_str_normalized',
+          scale_dtype=jnp.float32,
+          explicit_dtype='bfloat16',
+          expected_dtype=jnp.bfloat16,
+      ),
+  )
+  def test_qarray_dtype_init_and_backwards_compat(
+      self, scale_dtype, explicit_dtype, expected_dtype
+  ):
+    qvalue = jnp.ones((4, 8), jnp.int8)
+    scale = jnp.ones((4, 1), scale_dtype)
+    qa = (
+        qarray.QArray(qvalue, scale)
+        if explicit_dtype is None
+        else qarray.QArray(qvalue, scale, dtype=explicit_dtype)
+    )
+    self.assertEqual(qa.dtype, expected_dtype)
+    self.assertIsInstance(qa.dtype, jnp.dtype)
+    self.assertEqual(qa.scale.dtype, scale_dtype)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='f32_scale_cast_to_bf16',
+          init_scale_dtype=jnp.float32,
+          scale_vals=[[1.00390625]],
+          cast_dtype=jnp.bfloat16,
+          expected_vals=[[100.5]],
+      ),
+      dict(
+          testcase_name='bf16_scale_cast_to_f32',
+          init_scale_dtype=jnp.bfloat16,
+          scale_vals=[[0.50390625]],
+          cast_dtype=jnp.float32,
+          expected_vals=[[50.390625]],
+      ),
+  )
+  def test_qarray_astype_preserves_scale_dtype(
+      self, init_scale_dtype, scale_vals, cast_dtype, expected_vals
+  ):
+    qa = qarray.QArray(
+        jnp.array([[100]], dtype=jnp.int8),
+        jnp.array(scale_vals, dtype=init_scale_dtype),
+    )
+    casted = qa.astype(cast_dtype)
+    self.assertEqual(casted.dtype, cast_dtype)
+    self.assertEqual(casted.scale.dtype, init_scale_dtype)
+    self.assertTrue(jnp.array_equal(casted.scale, qa.scale))
+    dq = qarray.dequantize(casted)
+    self.assertEqual(dq.dtype, cast_dtype)
+    expected = jnp.array(expected_vals, dtype=cast_dtype)
+    self.assertTrue(jnp.array_equal(dq, expected), f'{dq} != {expected}')
+
+  def test_validate_qarray_rejects_invalid_dtype(self):
+    bad_qa = qarray.QArray(
+        jnp.ones((2, 4), jnp.int8),
+        jnp.ones((2, 1), jnp.float32),
+        dtype=jnp.int32,
+    )
+    with self.assertRaisesRegex(ValueError, 'not a valid type for QArray'):
+      qarray.validate_qarray(bad_qa)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='bf16_input_f32_scale',
+          input_dtype=jnp.bfloat16,
+          scale_dtype=jnp.float32,
+          calibration_method='absmax',
+      ),
+      dict(
+          testcase_name='f32_input_bf16_scale',
+          input_dtype=jnp.float32,
+          scale_dtype=jnp.bfloat16,
+          calibration_method='absmax',
+      ),
+      dict(
+          testcase_name='bf16_input_f32_scale_asymmetric',
+          input_dtype=jnp.bfloat16,
+          scale_dtype=jnp.float32,
+          calibration_method='minmax',
+      ),
+  )
+  def test_quantize_api_scale_dtype_decoupled_from_dtype(
+      self, input_dtype, scale_dtype, calibration_method
+  ):
+    x = self._make_array((4, 16), calibration_method == 'minmax').astype(
+        input_dtype
+    )
+    qa = qarray.quantize_api(
+        x,
+        jnp.int8,
+        channelwise_axes=(0,),
+        calibration_method=calibration_method,
+        scale_dtype=scale_dtype,
+    )
+    self.assertEqual(qa.scale.dtype, scale_dtype)
+    self.assertEqual(qa.dtype, input_dtype)
+    dq = qarray.dequantize(qa)
+    self.assertEqual(dq.dtype, input_dtype)
+    mae = jnp.abs(x.astype(jnp.float32) - dq.astype(jnp.float32)).mean() / (
+        jnp.abs(x.astype(jnp.float32)).mean()
+    )
+    self.assertLess(mae, 0.02)
+
+  def test_quantize_with_scale_zero_point_preserves_scale_dtype(self):
+    x = jnp.array([[1.0, -2.0], [3.0, -4.0]], dtype=jnp.bfloat16)
+    scale = jnp.array([[2.0 / 127.5], [4.0 / 127.5]], dtype=jnp.float32)
+    qa = qarray.quantize_with_scale_zero_point(x, jnp.int8, scale, None)
+    self.assertEqual(qa.scale.dtype, jnp.float32)
+    self.assertEqual(qa.dtype, jnp.bfloat16)
+    self.assertEqual(qarray.dequantize(qa).dtype, jnp.bfloat16)
+
+  def test_quantize_api_rejects_invalid_scale_dtype(self):
+    x = jnp.ones((2, 4), dtype=jnp.bfloat16)
+    with self.assertRaisesRegex(ValueError, 'not a valid type for scale'):
+      qarray.quantize_api(x, jnp.int8, scale_dtype=jnp.int32)
+
+  @parameterized.parameters('absmax', 'minmax')
+  def test_quantize_api_narrow_scale_dtype_replaces_subnormal(
+      self, calibration_method
+  ):
+    # Tiny float32 values have a non-subnormal float32 scale (~1e-7) that
+    # underflows to 0 in float16; verify no division-by-zero NaNs occur.
+    x = jnp.array([[0.0, 1e-6], [-1e-6, 0.0]], dtype=jnp.float32)
+    with jax.debug_nans(True):
+      qa = qarray.quantize_api(
+          x,
+          jnp.int8,
+          channelwise_axes=(0,),
+          calibration_method=calibration_method,
+          scale_dtype=jnp.float16,
+      )
+      dq = qarray.dequantize(qa)
+    self.assertEqual(qa.scale.dtype, jnp.float16)
+    self.assertEqual(qa.dtype, jnp.float32)
+    self.assertTrue(jnp.array_equal(qa.scale, jnp.ones((2, 1), jnp.float16)))
+    self.assertFalse(jnp.isnan(qa.qvalue).any())
+    self.assertFalse(jnp.isnan(dq).any())
+
+  def test_qarray_dtype_pytree_and_jit(self):
+    x = self._make_array((4, 8)).astype(jnp.bfloat16)
+    qa = qarray.quantize_api(
+        x, jnp.int8, channelwise_axes=(0,), scale_dtype=jnp.float32
+    )
+    leaves, treedef = jax.tree.flatten(qa)
+    # qvalue and scale only; dtype is static aux data.
+    self.assertLen(leaves, 2)
+    unflattened = jax.tree.unflatten(treedef, leaves)
+    self.assertEqual(unflattened.dtype, jnp.bfloat16)
+    self.assertEqual(unflattened.scale.dtype, jnp.float32)
+
+    @jax.jit
+    def roundtrip(arr: qarray.QArray) -> tuple[qarray.QArray, jax.Array]:
+      casted = arr.astype(jnp.float32)
+      return casted, qarray.dequantize(arr)
+
+    jitted_qa, jitted_dq = roundtrip(qa)
+    self.assertEqual(jitted_qa.dtype, jnp.float32)
+    self.assertEqual(jitted_qa.scale.dtype, jnp.float32)
+    self.assertEqual(jitted_dq.dtype, jnp.bfloat16)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='fp8_f32_scale_bf16_dtype',
+          lhs_dtype=jnp.bfloat16,
+          rhs_qtype=jnp.float8_e4m3fn,
+          rhs_scale_dtype=jnp.float32,
+          rhs_dtype=jnp.bfloat16,
+          preferred_element_type=None,
+          expected_acc=jnp.float32,
+          expected_res=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='fp8_bf16_scale_bf16_dtype',
+          lhs_dtype=jnp.bfloat16,
+          rhs_qtype=jnp.float8_e4m3fn,
+          rhs_scale_dtype=jnp.bfloat16,
+          rhs_dtype=jnp.bfloat16,
+          preferred_element_type=None,
+          expected_acc=jnp.bfloat16,
+          expected_res=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='int8_f32_scale_bf16_dtype',
+          lhs_dtype=jnp.bfloat16,
+          rhs_qtype=jnp.int8,
+          rhs_scale_dtype=jnp.float32,
+          rhs_dtype=jnp.bfloat16,
+          preferred_element_type=None,
+          expected_acc=jnp.float32,
+          expected_res=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='explicit_preferred_still_promotes_acc_with_scale',
+          lhs_dtype=jnp.bfloat16,
+          rhs_qtype=jnp.float8_e4m3fn,
+          rhs_scale_dtype=jnp.float32,
+          rhs_dtype=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,
+          expected_acc=jnp.float32,
+          expected_res=jnp.bfloat16,
+      ),
+  )
+  def test_get_accumulator_and_result_type(
+      self,
+      lhs_dtype,
+      rhs_qtype,
+      rhs_scale_dtype,
+      rhs_dtype,
+      preferred_element_type,
+      expected_acc,
+      expected_res,
+  ):
+    lhs = jnp.ones((2, 4), dtype=lhs_dtype)
+    rhs = qarray.QArray(
+        jnp.ones((4, 2), dtype=rhs_qtype),
+        jnp.ones((4, 1), dtype=rhs_scale_dtype),
+        dtype=rhs_dtype,
+    )
+    acc, res = qarray.get_accumulator_and_result_type(
+        lhs, rhs, preferred_element_type=preferred_element_type
+    )
+    self.assertEqual(acc, expected_acc)
+    self.assertEqual(res, expected_res)
+
+  def test_get_accumulator_and_result_type_int_x_int(self):
+    lhs = qarray.QArray(
+        jnp.ones((2, 4), jnp.int8),
+        jnp.ones((2, 1), jnp.float32),
+        dtype=jnp.bfloat16,
+    )
+    rhs = qarray.QArray(
+        jnp.ones((4, 2), jnp.int8),
+        jnp.ones((1, 2), jnp.float32),
+        dtype=jnp.bfloat16,
+    )
+    acc, res = qarray.get_accumulator_and_result_type(
+        lhs, rhs, preferred_element_type=None
+    )
+    self.assertEqual(acc, jnp.int32)
+    self.assertEqual(res, jnp.bfloat16)
 
 
 if __name__ == '__main__':

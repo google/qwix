@@ -993,11 +993,8 @@ class DotGeneralTest(parameterized.TestCase):
     p = jax.nn.softmax(logits, axis=-1).astype(jnp.float16)
     v = 0.1 * jax.random.normal(jax.random.key(1), (b, s, k, d))
     # Calibrate in f32 and only store the scale in f16.
-    v = qarray.quantize(
-        v,
-        qarray.HowToQuantize(
-            qtype=jnp.int8, channelwise_axes=(0, 1, 2), tiled_axes={}
-        ),
+    v = qarray.quantize_api(
+        v, jnp.int8, channelwise_axes=(0, 1, 2), scale_dtype=jnp.float16
     ).astype(jnp.float16)
     dnums = (((3,), (1,)), ((0, 1), (0, 2)))
     fold_out = jax.jit(dot_general._fold_scale_dot_general, static_argnums=2)(
@@ -1033,6 +1030,53 @@ class DotGeneralTest(parameterized.TestCase):
         lhs
     )
     np.testing.assert_allclose(grad, expected, rtol=1e-5, atol=1e-5)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='fast_channelwise_remaining',
+          channelwise_axes=(1,),
+          qtype=jnp.int8,
+          expected_impl_name='_fast_dot_general',
+          expected_val=15.9375,
+      ),
+      dict(
+          testcase_name='fold_channelwise_contracting',
+          channelwise_axes=(0,),
+          qtype=jnp.int8,
+          expected_impl_name='_fold_scale_dot_general',
+          expected_val=15.9375,
+      ),
+      dict(
+          testcase_name='slow_nf4',
+          channelwise_axes=(1,),
+          qtype='nf4',
+          expected_impl_name='_slow_dot_general',
+          expected_val=16.0,
+      ),
+  )
+  def test_dot_general_bf16_with_f32_scale_outputs_bf16(
+      self, channelwise_axes, qtype, expected_impl_name, expected_val
+  ):
+    lhs = jnp.ones((8, 16), jnp.bfloat16)
+    rhs_fp = jnp.ones((16, 12), jnp.bfloat16)
+    rhs = qarray.quantize_api(
+        rhs_fp,
+        qtype,
+        channelwise_axes=channelwise_axes,
+        scale_dtype=jnp.float32,
+    )
+    self.assertEqual(rhs.scale.dtype, jnp.float32)
+    self.assertEqual(rhs.dtype, jnp.bfloat16)
+    expected_impl = getattr(dot_general, expected_impl_name)
+    with mock.patch.object(
+        dot_general, expected_impl_name, wraps=expected_impl
+    ) as mock_impl:
+      out = dot_general.dot_general(lhs, rhs, (([1], [0]), ([], [])))
+    mock_impl.assert_called_once()
+    self.assertEqual(out.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(
+        np.asarray(out), np.full((8, 12), expected_val, dtype=jnp.float32)
+    )
 
 
 if __name__ == '__main__':

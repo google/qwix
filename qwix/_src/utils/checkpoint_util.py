@@ -345,6 +345,11 @@ def _process_quantized_param(
       qvalue=qvalue,
       scale=scale,
       zero_point=zero_point,
+      dtype=(
+          template_param.dtype
+          if isinstance(template_param, qarray.QArray)
+          else scale.dtype
+      ),
   )
   qarray.validate_qarray(qarray_leaf)
   return qarray_leaf
@@ -565,6 +570,11 @@ def _requantize_quantized_param(
       qvalue=requantized.qvalue,
       scale=scale,
       zero_point=zero_point,
+      dtype=(
+          template_param.dtype
+          if isinstance(template_param, qarray.QArray)
+          else scale.dtype
+      ),
   )
   qarray.validate_qarray(qarray_leaf)
   return qarray_leaf
