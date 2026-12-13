@@ -54,7 +54,7 @@ def _loss(w_q, w, h):
 # jitted ADMM loop compiles once and is reused. At 100 iterations the runs have
 # converged: 300 gives the same losses on 20 seeds. d_in stays at 256 so that
 # g128 means two groups, and because at d_in = 128 with a strong shared input
-# direction (common=40) ADMM-Q often loses to GPTQ (see the T8 notes).
+# direction (common=40) ADMM-Q often loses to GPTQ.
 _FAST = dict(max_iter=100, update_iter=3)
 
 # Required improvement over GPTQ / round-to-nearest. Over 20 seeds at the size
