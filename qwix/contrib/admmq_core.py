@@ -24,8 +24,7 @@ written against Qwix's quantization primitives, so that its result is a regular
 contract as ``qwix.contrib.gptq_core.quantize_weight``: it minimizes
 ||W @ X - W_q @ X||^2 given the Hessian H = X @ X.T.
 
-The algorithm is the one in ``admm-q-main/solvers_jax.py`` (itself a port of
-``solvers.py``):
+Algorithm outline:
 
 * Scales come from a clip-ratio search over Qwix's own calibration (absmax,
   minmax, ...), shrinking the calibrated range and keeping the ratio with the
@@ -47,16 +46,13 @@ Paper vs. reference code, and the options that choose between them. The paper
 paper's experiments differ in four small ways. Each difference is an option
 of ``quantize_weight``, and ``preset`` sets all of them at once:
 
-  option                    preset='reference'         preset='paper'
+  option                    preset='reference'   preset='paper'
                             (default)
-  rho_update_every          3 (solvers.py:410, 537)    1 (Alg. 1, Sec. 3.6)
-  pairswap                  'ill_conditioned'          'always' (Alg. 1,
-                            (solvers.py:450, 550)      line 13)
-  refresh_accept            'reference'                'appendix_b' (App. B)
-                            (solvers.py:340-390)
-  damping_base              'mean_diag'                'trace' (App. D)
-                            (solvers.py:434)
-  ill_conditioned_schedule  True (solvers.py:449-456)  True (not in paper)
+  rho_update_every          3                    1 (Alg. 1, Sec. 3.6)
+  pairswap                  'ill_conditioned'    'always' (Alg. 1, line 13)
+  refresh_accept            'reference'          'appendix_b' (App. B)
+  damping_base              'mean_diag'          'trace' (App. D)
+  ill_conditioned_schedule  True                 True (not in paper)
 
 The default, ``preset='reference'``, reproduces the reference code, and this
 file before these options existed, bit for bit; the paper's choices are opt
@@ -67,36 +63,35 @@ times harder than the GPTQ damping that the same sentence cites, so it is most
 likely a slip in the paper's wording. See each option in ``quantize_weight``.
 
 Hyperparameters and where they come from. "Paper" means arXiv:2605.11222v2
-(Aug 31, 2026); "reference code" means ``admm-q-main/solvers.py``, the PyTorch
-implementation used for the paper's experiments.
+(Aug 31, 2026); "reference code" means the authors' PyTorch implementation
+used for the paper's experiments.
 
 * rho = 0.1, rho_update = 1.1, max_iter = 300: paper, Appendix D
   ("Implementation details of ADMM-Q"). Growing rho geometrically keeps
   sum(1 / rho_t) finite, which is the condition for the convergence result in
   Section 3.6 (Theorem 1). The paper grows rho every iteration
   ("rho_t = rho_0 gamma^t", Section 3.6); the reference code applies the
-  factor once every 3 iterations (solvers.py:409-410, 537). The
-  ``rho_update_every`` option picks between them.
-* rho cap of 1e6: empirical default from the reference implementation
-  (solvers.py:538). Its purpose is not documented there; it bounds rho
-  after many updates.
+  factor once every 3 iterations. The ``rho_update_every`` option picks
+  between them.
+* rho cap of 1e6: empirical default from the reference implementation. Its
+  purpose is not documented there; it bounds rho after many updates.
 * Early stopping (``switch_iter = 30``, relative change of D below 1e-6):
-  empirical default from the reference implementation (solvers.py:541).
+  empirical default from the reference implementation.
 * Grid refresh: paper, Section 3.3 ("Grid refresh") and Appendix B. The
   paper does not say when to refresh. Both modes use the reference code's
   trigger: the relative error improvement over the last
   ``stagnation_window = 4`` checks falls below ``stagnation_tol = 1e-3``
-  (empirical defaults, solvers.py:413-416, 512-519). With
+  (empirical defaults). With
   ``refresh_accept='appendix_b'``, the grid is re-fitted to the projection
   target W + V / rho with the initial fitting routine, and accepted if it
   does not increase the D-update objective (Appendix B, Eq. 13); at most one
   refresh is accepted. With ``'reference'``, the grid is re-fitted to the
   iterate B, accepted only if it lowers the true Hessian-weighted error by
-  ``refresh_accept_rel = 1e-3`` (solvers.py:385), and tried only once.
+  ``refresh_accept_rel = 1e-3``, and tried only once.
 * Condition-number thresholds 5e4 and 3e5, and the ill-conditioned settings
   (rho = 0.05, or 0.01 above 3e5; rho_update = 1.05; PairSwap): empirical
-  defaults from the reference implementation (solvers.py:449-456, 550). They
-  are not stated in the paper. The condition number is that of the damped,
+  defaults from the reference implementation. They are not stated in the
+  paper. The condition number is that of the damped,
   diagonally normalized H (Section 3.2), so it is scale free. The intuition
   (ours, not tested in the paper) is that a smaller, slower-growing rho lets
   B move further from the starting grid before the penalty pins it to D.
@@ -106,19 +101,18 @@ implementation used for the paper's experiments.
   option picks between them.
 * Clip-ratio search (``norm = 2.4``, ``grid = 100``, ``maxshrink = 0.8``):
   the paper (Section 3.4, "Clipping Heuristics", and Appendix D) states 100
-  grid points and maximum shrink 0.8, and says it is "the default method used
-  in GPTQ and SpinQuant". The exponent 2.4 is not stated in the paper; it is
-  the default of GPTQ's reference quantizer (IST-DASLab/gptq, quant.py,
-  ``Quantizer.configure``), carried over unchanged in solvers.py:73.
+  grid points and maximum shrink 0.8, the default clip search used in GPTQ.
+  The exponent 2.4 is not stated in the paper; it is the default of GPTQ's
+  original quantizer (IST-DASLab/gptq, quant.py, ``Quantizer.configure``).
 * ``percdamp = 0.01`` of the mean diagonal of H: GPTQ's damping, as in
-  ``gptq_core`` and the reference code (solvers.py:434). Appendix D writes
+  ``gptq_core`` and the reference code. Appendix D writes
   "H' = H + 0.01 Tr(X^T X) I, following Frantar et al. [2023]", but
   Tr(X^T X) = C mean(diag), so read literally that is C times stronger than
   the GPTQ damping it cites (110x at C = 11008). ``damping_base='trace'``
   implements the literal formula (part of ``preset='paper'``); it is not the
   default.
 
-Grid conventions are Qwix's, not SpinQuant's: for int4, codes lie in [-8, 7];
+Grid conventions are Qwix's: for int4, codes lie in [-8, 7];
 symmetric scales are absmax / 7.5 (``numerics.get_symmetric_bound``) and
 asymmetric ones use an integer zero point in the same signed range.
 
@@ -126,7 +120,7 @@ Only integer qtypes are supported (int2-int8, including the synthetic 'int3'
 etc.). ``is_supported`` tells callers when to fall back to plain PTQ.
 """
 
-# We try to use the same naming as solvers.py / gptq_core.py, thus
+# We try to use the same naming as the paper and gptq_core.py, thus
 # pylint: disable=invalid-name
 
 from collections.abc import Mapping
@@ -326,20 +320,20 @@ FLOAT32_PERCDAMP = 0.01
 FLOAT32_EIG_FLOOR = 1e-6
 
 # PairSwap scores moves on the raw (unnormalized) H with its own light
-# damping: 1e-4 times the mean diagonal, as in the reference code
-# (solvers.py:675, pairswap_batched). Empirical default; not in the paper.
+# damping: 1e-4 times the mean diagonal, as in the reference code. Empirical
+# default; not in the paper.
 PAIRSWAP_PERCDAMP = 1e-4
 
 # Condition numbers (of the damped, normalized H) above which a layer counts
 # as ill-conditioned and very ill-conditioned. Empirical defaults from the
-# reference implementation (solvers.py:449-456); not in the paper.
+# reference implementation; not in the paper.
 ILL_CONDITIONED = 5e4
 VERY_ILL_CONDITIONED = 3e5
 
 # Settings that differ between the paper and the reference code. See the
 # module docstring and quantize_weight's Args.
 PRESETS = {
-    # The default: the PyTorch reference code (solvers.py), bit for bit.
+    # The default: the PyTorch reference code, bit for bit.
     'reference': dict(
         rho_update_every=3,
         pairswap='ill_conditioned',
@@ -605,7 +599,7 @@ def _admm_loop(
         )
 
     # The 1e-6 stopping tolerance is an empirical default from the reference
-    # implementation (solvers.py:541).
+    # implementation.
     converged = (s['i'] >= switch_iter) & (d_rel < 1e-6)
     return dict(s, done=converged)
 
@@ -635,7 +629,7 @@ def _admm_loop(
     # Geometric growth keeps sum(1 / rho_t) finite (paper, Theorem 1). The
     # paper grows rho every iteration; the reference code every 3, right
     # after its check. The 1e6 cap is an empirical default from the
-    # reference implementation (solvers.py:538). From rho = 0.1 with growth
+    # reference implementation. From rho = 0.1 with growth
     # 1.1 per iteration, the cap is reached after about 170 iterations; past
     # it rho stays fixed, D stops changing, and the stopping rule ends the
     # loop at the next check.
@@ -803,7 +797,7 @@ def quantize_weight(
       (empirical default from the reference implementation).
     percdamp: damping added to the diagonal of H before ADMM, as a fraction
       of its mean diagonal (or of its trace; see ``damping_base``). 0.01 is
-      GPTQ's value and the reference code's (solvers.py:434). More damping
+      GPTQ's value and the reference code's. More damping
       solves a different problem than the true H, and it costs accuracy: on
       synthetic layers with 512 to 11008 columns, 0.02 raised the loss by 8%
       to 168% and 0.05 by up to 5x (T2 measurements, float32 path).
@@ -829,32 +823,32 @@ def quantize_weight(
       60x worse on layers where one eigenvalue dominates (T2 measurements);
       see FLOAT32_EIG_FLOOR.
     pairswap_percdamp: damping of the raw H inside PairSwap, as a fraction
-      of its mean diagonal (default 1e-4, reference code solvers.py:675).
+      of its mean diagonal (default 1e-4, as in the reference code).
     preset: 'reference' (default) or 'paper'. Sets the five options below;
       each one given explicitly (not None) overrides the preset. 'reference'
-      reproduces the PyTorch reference code (solvers.py), and this function
+      reproduces the PyTorch reference code, and this function
       before these options existed, bit for bit. 'paper' switches the four
       settings where the paper's text differs from that code: rho_update_every
       1, pairswap 'always', refresh_accept 'appendix_b', damping_base
       'trace'.
     rho_update_every: grow rho every this many iterations. Paper: 1
       ("rho_t = rho_0 gamma^t", Section 3.6). Reference code: 3, at each
-      error check (solvers.py:537).
+      error check.
     pairswap: when to run the final PairSwap pass (paper, Section 3.5).
       'always' (paper, Algorithm 1, line 13), 'ill_conditioned' (reference
       code: only when the condition number of the normalized, damped H is
-      above 5e4; solvers.py:450, 550), or 'never'.
+      above 5e4), or 'never'.
     refresh_accept: how a grid refresh is fitted and accepted.
       'appendix_b' (paper, Appendix B): re-fit to the projection target
       B + V / rho with the initial fitting routine; keep the new grid if the
       re-projected D is no farther from that target (Eq. 13); retry on later
-      stalls until one refresh is accepted. 'reference' (solvers.py:340-390):
+      stalls until one refresh is accepted. 'reference':
       re-fit to the iterate B with a plain-MSE search against the original
       weights; keep it only if the true Hessian-weighted error drops by
       ``refresh_accept_rel``; try once. Both use the stagnation trigger above,
       since the paper does not say when to refresh.
     damping_base: what ``percdamp`` multiplies. 'mean_diag' (GPTQ and the
-      reference code; solvers.py:434) or 'trace' (the literal formula in
+      reference code) or 'trace' (the literal formula in
       Appendix D, "H' = H + 0.01 Tr(X^T X) I, following Frantar et al.").
       Tr(X^T X) is C times the mean diagonal, so 'trace' damps C times harder
       (110x at C = 11008) than the GPTQ damping the same sentence cites, and
@@ -862,7 +856,7 @@ def quantize_weight(
       likely a slip in the paper's wording; it is offered to check that.
     ill_conditioned_schedule: on layers whose condition number is above 5e4,
       start rho at 0.05 (0.01 above 3e5) and grow it by 1.05 instead of
-      ``rho``/``rho_update``. Reference code (solvers.py:449-456); not in the
+      ``rho``/``rho_update``. Reference code; not in the
       paper. Default True in both presets.
 
   Returns:
@@ -905,7 +899,7 @@ def quantize_weight(
     )
     cond_num = float(L[-1]) / max(float(L[0]), 1e-12)
     # Thresholds and ill-conditioned settings are empirical defaults from the
-    # reference implementation (solvers.py:449-456); they are not in the
+    # reference implementation; they are not in the
     # paper. See the module docstring.
     ill_conditioned = cond_num > ILL_CONDITIONED
     if ill_conditioned and opts['ill_conditioned_schedule']:
