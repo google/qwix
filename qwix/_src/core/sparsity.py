@@ -15,15 +15,61 @@
 """Basic functionalities for introducing sparsity in neural networks."""
 
 import dataclasses
+import re
 from typing import Optional
 
 import jax
 import jax.numpy as jnp
 
 
+@dataclasses.dataclass(frozen=True)
+class StructuredSparsity:
+  """Configuration for N:M structured sparsity.
+
+  Attributes:
+    n: Number of non-zero elements retained per group (`0 < n < m <= 4`).
+    m: Group size along the sparse dimension (`0 < n < m <= 4`).
+    stride: Step between consecutive elements in a group (currently must be 1).
+    dimension: Sparse axis index, normalized to a negative axis on
+      `SparseArray`.
+  """
+
+  n: int
+  m: int
+  stride: int = 1
+  dimension: int | None = None
+
+  def __post_init__(self):
+    if not 0 < self.n < self.m <= 4:
+      raise ValueError(f'Expected 0 < n < m <= 4; got n={self.n}, m={self.m}.')
+    if self.stride <= 0:
+      raise ValueError(f'stride must be positive; got stride={self.stride}.')
+    if self.stride != 1:
+      raise NotImplementedError(
+          f'Only stride == 1 is supported; got stride={self.stride}.'
+      )
+
+
+def parse_structured_sparsity(
+    spec: str, *, dimension: int | None = None
+) -> StructuredSparsity:
+  """Parses an `'N:M'` spec such as `'1:4'` into a `StructuredSparsity`."""
+  match = re.fullmatch(r'(\d+):(\d+)', spec) if isinstance(spec, str) else None
+  if match is None:
+    raise ValueError(
+        "Expected structured sparsity as an 'N:M' string, e.g. '1:4'; got"
+        f' {spec!r}.'
+    )
+  return StructuredSparsity(int(match[1]), int(match[2]), dimension=dimension)
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class SparsityRule:
-  """Sparsity rules that match and configure the sparsity behavior."""
+  """DEPRECATED: Sparsity rules that match and configure sparsity behavior.
+
+  Legacy sparsity paths are scheduled for removal. Do not add new callers
+  or dependencies.
+  """
 
   # N:M sparsity for weights and activations. If m > 0, sparsity is enabled.
   # 1:4/2:4 and 3:4 sparsity are supported.
@@ -54,7 +100,10 @@ def apply_sparsity(
     is_channelwise: bool = False,
     pruned_value: Optional[jax.Array] = None,
 ) -> jax.Array:
-  """Returns sparsified inputs based on input mask.
+  """DEPRECATED: Returns sparsified inputs based on input mask.
+
+  Legacy sparsity paths are scheduled for removal. Do not add new callers
+  or dependencies.
 
   Args:
     inputs: The input tensor.
@@ -64,7 +113,8 @@ def apply_sparsity(
     pruned_value: If not None, it replaces the value of pruned elements (zeros)
       with the given pruned_value.
 
-  Returns: The masked input tensor.
+  Returns:
+    The masked input tensor.
   """
   if is_channelwise:
     mask = mask * jnp.ones_like(inputs).astype(jnp.bool_)
@@ -87,6 +137,7 @@ def get_sparsity_mask(
     offset: int = 0,
     *,
     axis: int | None = None,
+    stride: int = 1,
 ) -> jax.Array:
   """Returns sparsified inputs for n:m structured pruning.
 
@@ -111,14 +162,22 @@ def get_sparsity_mask(
         (offset * m). Offset != 128 may not be best optimized for the memory
         layout.
     axis: Optional axis along which to form the N:M groups. When specified,
-      groups of `m_sparsity` consecutive elements along `axis` keep their
+      groups of `m_sparsity` elements spaced by `stride` along `axis` keep their
       `n_sparsity` largest magnitudes without flattening other dimensions
       (`order` is ignored, and `block_size > 1` or `offset != 0` is rejected).
+    stride: Step along `axis` between elements within each N:M group (`1` for
+      contiguous groups; `stride != 1` requires `axis` to be specified).
 
   Returns:
     A mask that indicates the pruning locations (`True`: kept, `False`:
     pruned).
   """
+  if stride <= 0:
+    raise ValueError(f'stride must be positive; got {stride=}.')
+  if axis is None and stride != 1:
+    raise ValueError(
+        f'stride != 1 requires an explicit axis; got axis=None, {stride=}.'
+    )
   assert (
       n_sparsity <= m_sparsity
   ), f'N must be lower than M for N:M ({n_sparsity}:{m_sparsity}) sparsity.'
@@ -129,11 +188,12 @@ def get_sparsity_mask(
       )
     axis %= inputs.ndim
     shape = inputs.shape
-    if shape[axis] % m_sparsity != 0:
+    group_span = m_sparsity * stride
+    if shape[axis] % group_span != 0:
       raise ValueError(
           f'Cannot apply {n_sparsity}:{m_sparsity} sparsity along axis {axis}'
           f' of an array with shape {shape}: dimension {shape[axis]} is not'
-          f' divisible by M={m_sparsity}.'
+          f' divisible by M*stride={group_span}.'
       )
     if block_size > 1 or offset != 0:
       raise ValueError(
@@ -142,7 +202,7 @@ def get_sparsity_mask(
       )
     grouped_shape = (
         shape[:axis]
-        + (shape[axis] // m_sparsity, m_sparsity)
+        + (shape[axis] // group_span, m_sparsity, stride)
         + shape[axis + 1 :]
     )
     magnitudes = jnp.moveaxis(
@@ -273,7 +333,10 @@ def get_sparsity_mask_unstructured(
     mask: jax.Array | None,
     prune_rate: jax.Array | float,
 ) -> jax.Array:
-  """Computes a sparisty mask to prune the required percentage of weights.
+  """DEPRECATED: Computes a sparsity mask to prune a percentage of weights.
+
+  Legacy sparsity paths are scheduled for removal. Do not add new callers
+  or dependencies.
 
   The mask is calculated by thresholding the absolute values of inputs. The
   threshold is the lowest value greater than prune_rate percent of weights, i.e.
@@ -306,7 +369,10 @@ def prune_inputs_n_m(
     offset: int = 0,
     axis: int | None = None,
 ) -> jax.Array:
-  """Returns pruned array with N:M (structured) pruning.
+  """DEPRECATED: Returns pruned array with N:M (structured) pruning.
+
+  Legacy sparsity paths are scheduled for removal. Do not add new callers
+  or dependencies.
 
   N:M pruning makes at most N values non-zero in each block of M consecutive
   values.

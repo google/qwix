@@ -13,7 +13,8 @@
 # limitations under the License.
 """Shared provider support for boxed quantized parameters."""
 
-from typing import Callable, Generic, Sequence, TypeVar
+import functools
+from typing import Any, Callable, Generic, Sequence, TypeVar
 
 import flax
 from flax import linen as nn
@@ -81,24 +82,6 @@ class WithAux(Generic[ArrayTypeVar]):
 nnx.register_data_type(WithAux)
 
 
-def _get_tile_size(
-    tile_size: int | float | None, qtype: jax.typing.DTypeLike
-) -> int | float | None:
-  """Returns the tile size, or the block size of a microscaled qtype if unset.
-
-  Microscaled formats have a fixed block size, so `tile_size` can stay unset
-  for them; it then also stays unset for the other operand, e.g. per-token
-  activations with MXFP4 weights.
-
-  Args:
-    tile_size: The tile size from the quantization rule.
-    qtype: The qtype of the operand being quantized.
-  """
-  if tile_size is None:
-    return numerics.get_microscaled_block_size(qtype)
-  return tile_size
-
-
 class BoxedParamProvider(qconfig.QuantizationProvider):
   """Base provider for runtime ops that substitute boxed parameters.
 
@@ -133,6 +116,7 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
       preferred_element_type: jax.typing.DTypeLike | None = None,
       *,
       out_sharding: jax.sharding.NamedSharding | None = None,
+      **kwargs: Any,
   ) -> jax.Array:
     rule, op_id = self._get_current_rule_and_op_id('dot_general')
     if rule is None or rule.weight_qtype is None:
@@ -143,13 +127,15 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
           precision=precision,
           preferred_element_type=preferred_element_type,
           out_sharding=out_sharding,
+          **kwargs,
       )
+    qconfig.check_unsupported_options('Quantized dot_general', kwargs)
 
     def get_how_to_quantize(*, qtype, **kwargs):
       return dot_general.get_how_to_quantize(
           dimension_numbers=dimension_numbers,
           ndims=(len(lhs.shape), len(rhs.shape)),
-          tile_size=_get_tile_size(rule.tile_size, qtype),
+          tile_size=numerics.resolve_tile_size(rule.tile_size, qtype),
           qtype=qtype,
           **kwargs,
       )
@@ -187,7 +173,12 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
           lhs, lhs_how, rule, op_id + '_lhs', _qarray_module=self._qarray_module  # pyrefly: ignore[unsupported-operation]
       )
     return self._dot_general_fn(
-        lhs, rhs, dimension_numbers, out_sharding=out_sharding  # pyrefly: ignore[bad-argument-type]
+        lhs,
+        rhs,  # pyrefly: ignore[bad-argument-type]
+        dimension_numbers,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+        out_sharding=out_sharding,
     )
 
   def einsum(
@@ -198,6 +189,7 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
       preferred_element_type: jax.typing.DTypeLike | None = None,
       _dot_general: Callable[..., jax.Array] = jax.lax.dot_general,  # pylint: disable=invalid-name
       out_sharding=None,
+      **kwargs: Any,
   ) -> jax.Array:
     rule, op_id = self._get_current_rule_and_op_id('einsum')
     if rule is None or rule.weight_qtype is None:
@@ -208,7 +200,9 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
           preferred_element_type=preferred_element_type,
           _dot_general=_dot_general,
           out_sharding=out_sharding,
+          **kwargs,
       )
+    qconfig.check_unsupported_options('Quantized einsum', kwargs)
     if len(operands) != 2:
       # TODO(jiwonshin): Support N-ary einsum if there is a need in the future.
       raise ValueError(f'Unsupported einsum format: {einsum_str=} {operands=}')
@@ -218,7 +212,7 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
       return einsum.get_how_to_quantize(
           einsum_str=einsum_str,
           ndims=(len(lhs.shape), len(rhs.shape)),
-          tile_size=_get_tile_size(rule.tile_size, qtype),
+          tile_size=numerics.resolve_tile_size(rule.tile_size, qtype),
           qtype=qtype,
           **kwargs,
       )
@@ -255,7 +249,13 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
       lhs = quantize_act(
           lhs, lhs_how, rule, op_id + '_lhs', _qarray_module=self._qarray_module  # pyrefly: ignore[unsupported-operation]
       )
-    return self._einsum_fn(einsum_str, lhs, rhs)
+    return self._einsum_fn(
+        einsum_str,
+        lhs,
+        rhs,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+    )
 
   def conv_general_dilated(
       self,
@@ -271,6 +271,7 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
       precision: jax.lax.PrecisionLike = None,
       preferred_element_type: jax.typing.DTypeLike | None = None,
       out_sharding=None,
+      **kwargs: Any,
   ) -> jax.Array:
     rule, op_id = self._get_current_rule_and_op_id('conv_general_dilated')
     if rule is None or rule.weight_qtype is None:
@@ -287,7 +288,9 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
           precision=precision,
           preferred_element_type=preferred_element_type,
           out_sharding=out_sharding,
+          **kwargs,
       )
+    qconfig.check_unsupported_options('Quantized conv_general_dilated', kwargs)
     dimension_numbers = jax.lax.conv_dimension_numbers(
         lhs.shape, rhs.shape, dimension_numbers
     )
@@ -358,6 +361,7 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
       precision: jax.lax.PrecisionLike = None,
       preferred_element_type: jax.typing.DTypeLike | None = None,
       out_sharding=None,
+      **kwargs: Any,
   ):
     """Intercepts jax.numpy.dot."""
     return dot.dot(
@@ -366,7 +370,9 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
         precision=precision,
         preferred_element_type=preferred_element_type,
         out_sharding=out_sharding,
-        _qwix_dot_general=self.dot_general,
+        # qwix.dot mirrors jnp.dot and takes no extra options, so bind them to
+        # dot_general, which handles them.
+        _qwix_dot_general=functools.partial(self.dot_general, **kwargs),
     )
 
   def asarray(self, a, dtype=None, order=None, **kwargs):
@@ -503,8 +509,16 @@ def create_quantized_param(
   module = flax_util.get_current_module()
   if isinstance(module, nn.Module):
     if not module.is_initializing():
+      mod_path = (
+          '/'.join(map(str, flax_util.get_current_module_path()))
+          or module.name
+          or '<root>'
+      )
       raise ValueError(
-          "It seems you're feeding an unquantized param to a quantized model."
+          f"Expected quantized parameter for '{name}' in Linen module"
+          f" '{mod_path}' (type QArray or WithAux), but got an unquantized"
+          f' {type(value).__name__}. If using PTQ, ensure'
+          ' qwix.quantize_params() was called on this variable subtree.'
       )
     param = module.get_variable('params', name)
     boxed = jax.tree.map(

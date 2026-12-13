@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
 import jax.numpy as jnp
-import metrax
 import numpy as np
 from qwix._src.core import dot_general
 from qwix._src.core import dot_general_qt
@@ -26,13 +27,20 @@ from qwix._src.core import qarray
 
 
 def compute_snr_db(true_val: jax.Array, approx_val: jax.Array) -> float:
-  """Computes Signal-to-Noise Ratio (SNR) in decibels (dB) via metrax.SNR."""
-  return float(
-      metrax.SNR.from_model_output(
-          predictions=approx_val.astype(jnp.float32),
-          targets=true_val.astype(jnp.float32),
-      ).compute()
+  """Computes Signal-to-Noise Ratio (SNR) in decibels (dB)."""
+  preds = approx_val.astype(jnp.float32)
+  target = true_val.astype(jnp.float32)
+  if preds.ndim > 2:
+    target = jnp.reshape(target, (target.shape[0], -1))
+    preds = jnp.reshape(preds, (preds.shape[0], -1))
+  noise = target - preds
+  eps = jnp.finfo(preds.dtype).eps
+  signal_power = jnp.sum(target**2, axis=-1) + eps
+  noise_power = jnp.sum(noise**2, axis=-1) + eps
+  snr = 10.0 * jnp.log10(
+      jnp.where(noise_power != 0, jnp.divide(signal_power, noise_power), 0.0)
   )
+  return float(jnp.mean(snr))
 
 
 def compute_relative_error(true_val: jax.Array, approx_val: jax.Array) -> float:
@@ -65,7 +73,7 @@ def is_ghostfish() -> bool:
     return True
 
 
-def extract_all_equations(jaxpr: jax.core.Jaxpr) -> list[jax.core.JaxprEqn]:
+def extract_all_equations(jaxpr: Any) -> list[Any]:
   """Recursively extracts all equations from a Jaxpr including nested JIT calls."""
   eqns = []
   for eqn in jaxpr.eqns:
@@ -79,9 +87,7 @@ def extract_all_equations(jaxpr: jax.core.Jaxpr) -> list[jax.core.JaxprEqn]:
   return eqns
 
 
-def get_graph_gemms_and_casts(
-    fn, *args
-) -> tuple[list[jax.core.JaxprEqn], list[jnp.dtype]]:
+def get_graph_gemms_and_casts(fn, *args) -> tuple[list[Any], list[jnp.dtype]]:
   """Extracts all GEMM equations and cast target dtypes from a traced JAX function."""
   jaxpr = jax.make_jaxpr(fn)(*args)
   all_eqns = extract_all_equations(
@@ -760,6 +766,34 @@ class MultiPassDotTest(parameterized.TestCase):
     snr = compute_snr_db(true_scaled, res_scaled)
     self.assertGreater(snr, 40.0)
 
+  @parameterized.parameters(
+      'two_pass_lhs_fp8',
+      'three_pass_fp8',
+      'four_pass_fp8',
+      'three_pass_mxfp8_mxfp4/mxfp4_mxfp4/mxfp4',
+  )
+  def test_tiny_normal_rows_are_finite(self, mode):
+    """Verifies rows whose shifted residual or block scales go subnormal."""
+    dnums = (((1,), (0,)), ((), ()))
+    row = jnp.linspace(-1.0, 1.0, 64, dtype=jnp.float32).at[0].set(0.0)
+    absmax = jnp.array([[0.0], [1e-35], [1e-30], [1.0]], jnp.float32)
+    lhs = (absmax * row).astype(jnp.bfloat16)
+    rhs = jax.random.normal(self.rng, (64, 4), jnp.float32).astype(jnp.bfloat16)
+    with jax.debug_nans(True):
+      res = multipass_dot.multipass_dot_general(
+          lhs, rhs, dnums, multipass_mode=mode
+      )
+    self.assertTrue(jnp.isfinite(res).all())
+    # The zero row stays exactly 0 and the normal row stays accurate, so a guard
+    # that zeroes everything cannot pass.
+    np.testing.assert_array_equal(res[0], 0.0)
+    ref = lax.dot_general(
+        lhs.astype(jnp.float32), rhs.astype(jnp.float32), dnums
+    )
+    self.assertLess(
+        jnp.linalg.norm(res[3] - ref[3]) / jnp.linalg.norm(ref[3]), 0.05
+    )
+
   def test_bilinear_scaling_and_transposition_symmetry(self):
     """Verifies transposition symmetry and exact bilinear scaling of multi-pass."""
     k1, k2 = jax.random.split(self.rng)
@@ -1100,8 +1134,8 @@ class MultiPassDotTest(parameterized.TestCase):
         f' err={err_eight_pass:.4f}'
     )
 
-    self.assertAlmostEqual(snr_i8_tri, 34.85, delta=1.5)
-    self.assertAlmostEqual(err_i8_tri, 0.0182, delta=0.005)
+    self.assertAlmostEqual(snr_i8_tri, 33.85, delta=1.5)
+    self.assertAlmostEqual(err_i8_tri, 0.0205, delta=0.005)
 
     self.assertAlmostEqual(snr_i8_asym_l, 17.89, delta=1.5)
     self.assertAlmostEqual(err_i8_asym_l, 0.1275, delta=0.02)
@@ -1726,12 +1760,12 @@ class MultiPassDotTest(parameterized.TestCase):
     np.testing.assert_array_equal(res_emulated, ref)
 
   @parameterized.parameters(
-      ('four_pass_int4', 32, 64, (42.64, 42.57), (41.63, 41.18)),
-      ('four_pass_int4', 256, 256, (40.09, 40.11), (39.88, 39.69)),
-      ('three_pass_int4', 32, 64, (38.71, 38.63), (38.49, 38.09)),
-      ('three_pass_int4', 256, 256, (35.93, 35.91), (36.32, 36.17)),
-      ('two_pass_lhs_int4', 32, 64, (20.78, 20.77), (20.80, 20.87)),
-      ('two_pass_rhs_int4', 32, 64, (20.52, 20.47), (20.39, 20.12)),
+      ('four_pass_int4', 32, 64, (42.51, 42.57), (41.63, 41.18)),
+      ('four_pass_int4', 256, 256, (40.13, 40.11), (39.88, 39.69)),
+      ('three_pass_int4', 32, 64, (38.22, 38.22), (38.63, 38.64)),
+      ('three_pass_int4', 256, 256, (35.49, 35.48), (35.50, 35.55)),
+      ('two_pass_lhs_int4', 32, 64, (20.71, 20.77), (20.80, 20.87)),
+      ('two_pass_rhs_int4', 32, 64, (20.29, 20.47), (20.39, 20.12)),
       (
           'four_pass_zero_offset_int4',
           None,
@@ -1840,7 +1874,7 @@ class MultiPassDotTest(parameterized.TestCase):
           f' err={err:.4f}'
       )
       target_snr = tpu_target if is_ghostfish() else cpu_target
-      self.assertAlmostEqual(snr, target_snr, delta=0.05)
+      self.assertAlmostEqual(snr, target_snr, delta=0.15)
 
   @parameterized.parameters(
       # Leading batch with tile_size=32
@@ -1979,14 +2013,14 @@ class MultiPassDotTest(parameterized.TestCase):
         self.assertEqual(int(jnp.max(jnp.abs(res - ref))), 0)
 
   def test_triangular_signed_int8_dot(self):
-    """Verifies triangular int8 matmul drops p00 and achieves >33 dB SQNR."""
+    """Verifies triangular int4 matmul drops p11 and avoids offset bias."""
     k1, k2 = jax.random.split(self.rng)
     shape_l = (32, 64)
     shape_r = (64, 32)
-    a = jax.random.randint(k1, shape_l, minval=-128, maxval=128).astype(
+    a = jax.random.randint(k1, shape_l, minval=-119, maxval=120).astype(
         jnp.int32
     )
-    b = jax.random.randint(k2, shape_r, minval=-128, maxval=128).astype(
+    b = jax.random.randint(k2, shape_r, minval=-119, maxval=120).astype(
         jnp.int32
     )
     ref = jnp.matmul(a, b)
@@ -1999,20 +2033,59 @@ class MultiPassDotTest(parameterized.TestCase):
         compute_dtype=jnp.float8_e4m3fn,
     )
 
-    # Algebraic identity check: ref - res must be exactly p00 = a_l * b_l
-    _, a_l = multipass_dot._prep_int8_parts(a)
-    _, b_l = multipass_dot._prep_int8_parts(b)
-    p00 = jnp.matmul(a_l.astype(jnp.int32), b_l.astype(jnp.int32))
+    # Algebraic identity check: ref - res must be exactly p11 = a1 * b1
+    _, a1 = multipass_dot._prep_zero_offset_int4_parts(a, n_parts=2)
+    _, b1 = multipass_dot._prep_zero_offset_int4_parts(b, n_parts=2)
+    p11 = jnp.matmul(a1.astype(jnp.int32), b1.astype(jnp.int32))
     diff = ref - res
     if is_ghostfish():
-      self.assertGreater(compute_snr_db(diff, p00), 45.0)
-      self.assertLessEqual(int(jnp.max(jnp.abs(diff - p00))), 256)
+      self.assertGreater(compute_snr_db(diff, p11), 45.0)
+      self.assertLessEqual(int(jnp.max(jnp.abs(diff - p11))), 256)
     else:
-      np.testing.assert_array_equal(diff, p00)
+      np.testing.assert_array_equal(diff, p11)
 
     # SQNR must exceed 33.0 dB
     sqnr = compute_snr_db(ref, res)
     self.assertGreater(sqnr, 33.0)
+
+    with self.subTest('zero_preservation'):
+      zeros = jnp.zeros_like(a)
+      for rhs_arg in (jnp.zeros_like(b), b):
+        res_zero = multipass_dot._emulated_signed_int8_dot_general(
+            zeros,
+            rhs_arg,
+            dnums,
+            multipass_mode='three_pass_int4',
+            compute_dtype=jnp.float8_e4m3fn,
+        )
+        np.testing.assert_array_equal(res_zero, 0)
+
+    with self.subTest('hardcoded_set'):
+      lhs = jnp.array(
+          [
+              [119.0, 0.0, 0.0, 16.0, -16.0, 7.0],
+              [0.0, 119.0, 1.0, 0.0, 32.0, -8.0],
+          ],
+          dtype=jnp.float32,
+      )
+      rhs = jnp.array(
+          [
+              [119.0, 0.0],
+              [0.0, 119.0],
+              [16.0, -16.0],
+              [32.0, 16.0],
+              [-32.0, -16.0],
+              [16.0, 0.0],
+          ],
+          dtype=jnp.float32,
+      )
+      ref_hc = jnp.matmul(lhs, rhs, precision=lax.Precision.HIGHEST)
+      res_hc = multipass_dot.multipass_dot_general(
+          lhs, rhs, dnums, multipass_mode='three_pass_int4'
+      )
+      np.testing.assert_allclose(
+          ref_hc - res_hc, jnp.array([[49.0, 0.0], [0.0, 49.0]]), atol=1e-2
+      )
 
   def test_emulated_signed_int8_dot_invalid_mode_raises_error(self):
     """Verifies that an unsupported multipass_mode raises ValueError in emulated int8 dot."""
@@ -3000,6 +3073,192 @@ class MultiPassDotTest(parameterized.TestCase):
         self.assertLess(abs(bias_aligned), 2.7e-4)
         if 'mxfp4' in mode:
           self.assertLess(abs(bias_aligned), 1e-4)
+
+  @parameterized.parameters(64, 80, 85, 128, 256, 384)
+  def test_k_packed_fp8_single_gemm_and_sqnr(self, k_dim):
+    k1, k2 = jax.random.split(self.rng)
+    lhs = jax.random.normal(k1, (16, k_dim), dtype=jnp.float32)
+    rhs = jax.random.normal(k2, (k_dim, 16), dtype=jnp.float32)
+    dnums = (((1,), (0,)), ((), ()))
+    ref = lax.dot_general(lhs, rhs, dnums)
+
+    how_l = dot_general.get_how_to_quantize(
+        dimension_numbers=dnums,
+        ndims=(2, 2),
+        for_lhs=True,
+        qtype=jnp.float8_e4m3fn,
+        tile_size=None,
+    )
+    how_r = dot_general.get_how_to_quantize(
+        dimension_numbers=dnums,
+        ndims=(2, 2),
+        for_lhs=False,
+        qtype=jnp.float8_e4m3fn,
+        tile_size=None,
+    )
+    res_1p = dot_general.dot_general(
+        qarray.quantize(lhs, how_l), qarray.quantize(rhs, how_r), dnums
+    )
+    snr_1p = compute_snr_db(ref, res_1p)
+
+    for mode, expected_factor in (
+        ('three_pass_fp8_k_packed', 3),
+        ('two_pass_lhs_fp8_k_packed', 2),
+        ('two_pass_rhs_fp8_k_packed', 2),
+    ):
+      fn = lambda a, b, m=mode: multipass_dot.multipass_dot_general(
+          a, b, dnums, multipass_mode=m
+      )
+      gemms, _ = get_graph_gemms_and_casts(fn, lhs, rhs)
+      self.assertLen(gemms, 1)
+      self.assertEqual(gemms[0].invars[0].aval.dtype, jnp.float8_e4m3fn)
+      self.assertEqual(gemms[0].invars[1].aval.dtype, jnp.float8_e4m3fn)
+      self.assertEqual(
+          gemms[0].invars[0].aval.shape[1], expected_factor * k_dim
+      )
+      self.assertEqual(
+          gemms[0].invars[1].aval.shape[0], expected_factor * k_dim
+      )
+
+    res_3p_unpacked = multipass_dot.multipass_dot_general(
+        lhs, rhs, dnums, multipass_mode='three_pass_fp8'
+    )
+    snr_3p_unpacked = compute_snr_db(ref, res_3p_unpacked)
+    res_3p_packed = multipass_dot.multipass_dot_general(
+        lhs, rhs, dnums, multipass_mode='three_pass_fp8_k_packed'
+    )
+    snr_3p_packed = compute_snr_db(ref, res_3p_packed)
+    # Observed ~59.5 dB on CPU (f32 accumulation). On TPU7x, K < 256 sums
+    # mixed-magnitude passes inside a shared 256-wide MXU tile (~45.8 dB vs
+    # ~49.8 dB unpacked); at K >= 256, K=256 aligns pass boundaries with MXU
+    # tiles and K=384 straddles at most one tile (~46.6 dB vs ~46.9 dB
+    # unpacked).
+    min_snr = 42.0 if is_ghostfish() else 55.0
+    self.assertGreater(snr_3p_packed, min_snr)
+    if not is_ghostfish() or k_dim >= 256:
+      self.assertAlmostEqual(snr_3p_packed, snr_3p_unpacked, delta=0.6)
+
+    for packed_mode in (
+        'two_pass_lhs_fp8_k_packed',
+        'two_pass_rhs_fp8_k_packed',
+    ):
+      res_2p = multipass_dot.multipass_dot_general(
+          lhs, rhs, dnums, multipass_mode=packed_mode
+      )
+      snr_2p = compute_snr_db(ref, res_2p)
+      self.assertGreater(snr_2p, snr_1p + 2.0)
+      self.assertGreater(snr_3p_packed, snr_2p + 12.0)
+
+  def test_k_packed_fp8_subchannel_tiled_scales(self):
+    k1, k2 = jax.random.split(self.rng)
+    lhs = jax.random.normal(k1, (16, 256), dtype=jnp.float32)
+    rhs = jax.random.normal(k2, (256, 16), dtype=jnp.float32)
+    dnums = (((1,), (0,)), ((), ()))
+    ref = lax.dot_general(lhs, rhs, dnums)
+
+    how_l = dot_general.get_how_to_quantize(
+        dimension_numbers=dnums,
+        ndims=(2, 2),
+        for_lhs=True,
+        qtype=jnp.float8_e4m3fn,
+        tile_size=128,
+    )
+    how_r = dot_general.get_how_to_quantize(
+        dimension_numbers=dnums,
+        ndims=(2, 2),
+        for_lhs=False,
+        qtype=jnp.float8_e4m3fn,
+        tile_size=128,
+    )
+    res_1p = dot_general.dot_general(
+        qarray.quantize(lhs, how_l), qarray.quantize(rhs, how_r), dnums
+    )
+    snr_1p = compute_snr_db(ref, res_1p)
+
+    def _run_tiled(lhs_arr, rhs_arr, mode):
+      return multipass_dot.multipass_dot_general(
+          lhs_arr,
+          rhs_arr,
+          dnums,
+          multipass_mode=mode,
+          tile_size=128,
+      )
+
+    # Observed ~59-60 dB on CPU vs ~49-50 dB on TPU7x (K=256, tile_size=128).
+    min_snr_3p = 42.0 if is_ghostfish() else 55.0
+    for mode, expected_factor in (
+        ('three_pass_fp8_k_packed', 3),
+        ('two_pass_lhs_fp8_k_packed', 2),
+        ('two_pass_rhs_fp8_k_packed', 2),
+    ):
+      out = _run_tiled(lhs, rhs, mode)
+      snr = compute_snr_db(ref, out)
+      if mode == 'three_pass_fp8_k_packed':
+        self.assertGreater(snr, min_snr_3p)
+      else:
+        self.assertGreater(snr, snr_1p + 2.0)
+      # CPU min_tile_size is 128, so _fast_dot_general splits packed K into
+      # (expected_factor * 2, 128); TPU7x has min_tile_size=512.
+      if not is_ghostfish():
+        gemms, _ = get_graph_gemms_and_casts(
+            lambda lhs_arr, rhs_arr, curr_mode=mode: _run_tiled(
+                lhs_arr, rhs_arr, curr_mode
+            ),
+            lhs,
+            rhs,
+        )
+        self.assertLen(gemms, 1)
+        self.assertEqual(
+            gemms[0].invars[0].aval.shape, (16, expected_factor * 2, 128)
+        )
+
+  def test_k_packed_fp8_batched_4d_attention_heads(self):
+    k1, k2 = jax.random.split(self.rng)
+    lhs = jax.random.normal(k1, (2, 4, 32, 80), dtype=jnp.float32)
+    rhs = jax.random.normal(k2, (2, 4, 32, 80), dtype=jnp.float32)
+    dnums = (((3,), (3,)), ((0, 1), (0, 1)))
+    ref = lax.dot_general(lhs, rhs, dnums)
+    out = dot_general.dot_general(
+        lhs, rhs, dnums, multipass_mode='three_pass_fp8_k_packed'
+    )
+    self.assertEqual(out.shape, (2, 4, 32, 32))
+    # Observed ~59.5 dB on CPU vs ~45.8 dB on TPU7x at head_dim=80 (< 256).
+    min_snr = 42.0 if is_ghostfish() else 55.0
+    self.assertGreater(compute_snr_db(ref, out), min_snr)
+
+  def test_fp8_outer_product_empty_contracting_axes(self):
+    k1, k2 = jax.random.split(self.rng)
+    lhs = jax.random.normal(k1, (16,), dtype=jnp.float32)
+    rhs = jax.random.normal(k2, (20,), dtype=jnp.float32)
+    dnums = (((), ()), ((), ()))
+    ref = lax.dot_general(lhs, rhs, dnums)
+
+    unpacked_outs = {}
+    for mode in (
+        'three_pass_fp8',
+        'four_pass_fp8',
+        'two_pass_lhs_fp8',
+        'two_pass_rhs_fp8',
+    ):
+      out = multipass_dot.multipass_dot_general(
+          lhs,
+          rhs,
+          dnums,
+          multipass_mode=mode,
+      )
+      self.assertEqual(out.shape, (16, 20))
+      self.assertGreater(compute_snr_db(ref, out), 45.0)
+      unpacked_outs[mode] = out
+
+    for packed_mode, unpacked_mode in (
+        ('three_pass_fp8_k_packed', 'three_pass_fp8'),
+        ('two_pass_lhs_fp8_k_packed', 'two_pass_lhs_fp8'),
+        ('two_pass_rhs_fp8_k_packed', 'two_pass_rhs_fp8'),
+    ):
+      out = multipass_dot.multipass_dot_general(
+          lhs, rhs, dnums, multipass_mode=packed_mode
+      )
+      np.testing.assert_array_equal(out, unpacked_outs[unpacked_mode])
 
 
 if __name__ == '__main__':

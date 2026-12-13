@@ -22,6 +22,15 @@ from qwix._src.providers import ptq
 from qwix.contrib import awq
 
 
+# The ops that AwqInferenceProvider intercepts, called on (x, w).
+_OPS = {
+    'dot_general': lambda x, w, **o: jax.lax.dot_general(
+        x, w, (((1,), (0,)), ((), ())), **o
+    ),
+    'einsum': lambda x, w, **o: jnp.einsum('ab,bc->ac', x, w, **o),
+}
+
+
 class AwqTest(parameterized.TestCase):
 
   def test_dense_model_linen(self):
@@ -494,6 +503,59 @@ class AwqTest(parameterized.TestCase):
     # Verify AWQ outperforms PTQ.
     mae = lambda x, y: jnp.mean(jnp.abs(x - y))
     self.assertLessEqual(mae(fp_y, awq_y), mae(fp_y, ptq_y))
+
+  @parameterized.parameters(*_OPS)
+  def test_op_passes_options_through(self, op):
+    """Options unknown to Qwix, e.g. from a newer JAX, reach JAX unchanged."""
+
+    class Module(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, y, **options):
+        return _OPS[op](x, y, **options)
+
+    mod = Module()
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    y = jnp.ones((3, 4), dtype=jnp.float32)
+    # JAX itself rejects the made-up option, with or without Qwix.
+    with self.assertRaises(TypeError) as jax_error:
+      mod.apply({}, x, y, new_option='x')
+    awq_mod = qwix_model.quantize_model(mod, awq.AwqInferenceProvider([]))
+    with self.assertRaises(TypeError) as awq_error:
+      awq_mod.apply({}, x, y, new_option='x')
+    self.assertEqual(str(awq_error.exception), str(jax_error.exception))
+
+  @parameterized.parameters(*_OPS)
+  def test_quantized_op_options(self, op):
+    class Model(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, **options):
+        w = self.param('kernel', nn.initializers.ones, (4, 8), jnp.float32)
+        return _OPS[op](x, w, **options)
+
+    model = Model()
+    x = jnp.ones((2, 4), dtype=jnp.float32)
+    variables = model.init(jax.random.key(0), x)
+    rules = [awq.AwqRule(weight_qtype=jnp.int8)]
+    cal_model = qwix_model.quantize_model(
+        model, awq.AwqCalibrationProvider(rules)
+    )
+    _, new_vars = cal_model.apply(variables, x, mutable='quant_stats')
+    ptq_model = qwix_model.quantize_model(model, ptq.PtqProvider(rules))
+    abs_vars = jax.eval_shape(ptq_model.init, jax.random.key(1), x)
+    awq_params = awq.quantize_params(
+        variables['params'], abs_vars['params'], new_vars['quant_stats']
+    )
+    self.assertIsInstance(awq_params['kernel'], awq.WithAwqScale)
+    awq_model = qwix_model.quantize_model(
+        model, awq.AwqInferenceProvider(rules)
+    )
+    awq_vars = {'params': awq_params}
+    # Options that Qwix does not know are ignored, like precision.
+    self.assertEqual(awq_model.apply(awq_vars, x, new_option='x').shape, (2, 8))
+    with self.assertRaisesRegex(NotImplementedError, 'reduction_order'):
+      awq_model.apply(awq_vars, x, reduction_order='linear')
 
 
 if __name__ == '__main__':

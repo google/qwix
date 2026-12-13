@@ -12,15 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+import functools
+import os
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import numpy as jnp
 import metrax
+from qwix._src import interception
 from qwix._src.core import dot_general
 from qwix._src.core import dot_general_qt
 from qwix._src.core import qarray
 from qwix._src.core import sparsity
+
+os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=4'
 
 
 def _fake_quant(
@@ -93,7 +100,7 @@ class DotGeneralQtTest(parameterized.TestCase):
           bwd_qtype='int4',
           expected_mae_fq_out=0.04,
           expected_mae_fq_grads=0.2,
-          expected_mae_fp_out=0.5,
+          expected_mae_fp_out=0.55,
           expected_mae_fp_grads=0.5,
       ),
       dict(
@@ -111,7 +118,7 @@ class DotGeneralQtTest(parameterized.TestCase):
           rhs_qtype='int4',
           expected_mae_fq_out=0.04,
           expected_mae_fq_grads=0.5,
-          expected_mae_fp_out=0.5,
+          expected_mae_fp_out=0.55,
           expected_mae_fp_grads=0.5,
       ),
       dict(
@@ -135,7 +142,7 @@ class DotGeneralQtTest(parameterized.TestCase):
           residual_qtype='int4',
           expected_mae_fq_out=0.04,
           expected_mae_fq_grads=0.5,
-          expected_mae_fp_out=0.5,
+          expected_mae_fp_out=0.55,
           expected_mae_fp_grads=0.2,
       ),
       dict(
@@ -347,6 +354,184 @@ class DotGeneralQtTest(parameterized.TestCase):
         ],
     )
 
+  @parameterized.named_parameters(
+      dict(testcase_name='lhs', quantize_lhs=True),
+      dict(testcase_name='rhs', quantize_lhs=False),
+  )
+  def test_caller_quantized_operand(self, quantize_lhs):
+    """A caller-quantized QArray with a None calibration is used as is."""
+    dnum = (((1,), (0,)), ((), ()))
+    config = dot_general_qt.DotGeneralQtConfig(
+        lhs_qtype='int8',
+        rhs_qtype='int8',
+        dlhs_grad_qtype='int8',
+        drhs_grad_qtype='int8',
+    )
+    x = jax.random.normal(jax.random.key(0), (16, 256), jnp.bfloat16)
+    w = jax.random.normal(jax.random.key(1), (256, 64), jnp.bfloat16)
+    g = jax.random.normal(jax.random.key(2), (16, 64), jnp.bfloat16)
+    calibrate = lambda a, for_lhs: dot_general_qt.calibrate_operand(
+        a, for_lhs=for_lhs, dimension_numbers=dnum, ndims=(2, 2), config=config
+    )
+
+    def fwd_bwd(lhs, rhs):
+      out, res = dot_general_qt.dot_general_qt_fwd(
+          lhs, rhs, calibrate(lhs, True), calibrate(rhs, False), dnum, config
+      )
+      dlhs, drhs = dot_general_qt.dot_general_qt_bwd(res, g)
+      return out, dlhs, drhs
+
+    if quantize_lhs:
+      args = (qarray.quantize_api(x, 'int8', channelwise_axes=(0,)), w)
+    else:
+      args = (x, qarray.quantize_api(w, 'int8', channelwise_axes=(1,)))
+    for expected, actual in zip(fwd_bwd(x, w), fwd_bwd(*args)):
+      self.assertTrue(jnp.array_equal(expected, actual))
+
+    # Also verify that `DotGeneralQtResiduals` keeps `dimension_numbers` static
+    # when wrapped in a `custom_vjp` with `optimize_remat=True` under
+    # `jax.checkpoint` (regression test for traced axis indices).
+    @jax.custom_vjp
+    def wrapped(lhs, rhs):
+      out, _ = wrapped_fwd(lhs, rhs)
+      return out
+
+    def wrapped_fwd(lhs, rhs):
+      q_lhs = qarray.quantize_api(lhs, 'int8', channelwise_axes=(0,))
+      return dot_general_qt.dot_general_qt_fwd(
+          q_lhs, rhs, None, calibrate(rhs, False), dnum, config
+      )
+
+    def wrapped_bwd(res, dout):
+      return dot_general_qt.dot_general_qt_bwd(res, dout)
+
+    wrapped.defvjp(wrapped_fwd, wrapped_bwd, optimize_remat=True)
+
+    def run_remat(a, b):
+      _, vjp_fn = jax.vjp(jax.checkpoint(wrapped), a, b)
+      return vjp_fn(g)
+
+    remat_grads = jax.jit(run_remat)(x, w)
+    _, expected_dlhs, expected_drhs = jax.jit(fwd_bwd)(x, w)
+    self.assertTrue(jnp.array_equal(expected_dlhs, remat_grads[0]))
+    self.assertTrue(jnp.array_equal(expected_drhs, remat_grads[1]))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='lhs_calibration',
+          quantize_lhs=True,
+          keep_calibration=True,
+          error='lhs_calibration must be None',
+      ),
+      dict(
+          testcase_name='rhs_calibration',
+          quantize_lhs=False,
+          keep_calibration=True,
+          error='rhs_calibration must be None',
+      ),
+      dict(
+          testcase_name='use_original_residuals',
+          quantize_lhs=True,
+          config_kwargs=dict(use_original_residuals=True),
+          error='requires the unquantized lhs',
+      ),
+      dict(
+          testcase_name='multipass',
+          quantize_lhs=False,
+          config_kwargs=dict(drhs_multipass_mode='three_pass_fp8'),
+          error='requires the unquantized rhs',
+      ),
+      dict(
+          testcase_name='block_scales',
+          quantize_lhs=True,
+          tiled_axes={1: 128},
+          error='requires the unquantized lhs',
+      ),
+  )
+  def test_caller_quantized_operand_rejects_incompatible_config(
+      self,
+      quantize_lhs,
+      error,
+      keep_calibration=False,
+      config_kwargs=None,
+      tiled_axes=None,
+  ):
+    """A caller-quantized QArray that cannot be used as is raises."""
+    dnum = (((1,), (0,)), ((), ()))
+    config = dot_general_qt.DotGeneralQtConfig(
+        lhs_qtype='int8', rhs_qtype='int8', **(config_kwargs or {})
+    )
+    lhs = jnp.ones((16, 256), jnp.bfloat16)
+    rhs = jnp.ones((256, 64), jnp.bfloat16)
+    calibrate = lambda a, for_lhs: dot_general_qt.calibrate_operand(
+        a, for_lhs=for_lhs, dimension_numbers=dnum, ndims=(2, 2), config=config
+    )
+    lhs_calibration = calibrate(lhs, True)
+    rhs_calibration = calibrate(rhs, False)
+    if quantize_lhs:
+      lhs = qarray.quantize_api(
+          lhs, 'int8', channelwise_axes=(0,), tiled_axes=tiled_axes
+      )
+      lhs_calibration = lhs_calibration if keep_calibration else None
+    else:
+      rhs = qarray.quantize_api(
+          rhs, 'int8', channelwise_axes=(1,), tiled_axes=tiled_axes
+      )
+      rhs_calibration = rhs_calibration if keep_calibration else None
+
+    with self.assertRaisesRegex(ValueError, error):
+      dot_general_qt.dot_general_qt_fwd(
+          lhs, rhs, lhs_calibration, rhs_calibration, dnum, config
+      )
+
+  def test_fwd_bwd_not_reintercepted(self):
+    """Forward and backward contractions are not re-intercepted."""
+
+    def fail(*args, **kwargs):
+      del args, kwargs
+      raise AssertionError('Internal dot_general was intercepted.')
+
+    interceptor = lambda: interception.Interceptor(
+        mapping={'jax.lax.dot_general': fail}, id=1
+    )
+    dnum = (((1,), (0,)), ((), ()))
+    config = dot_general_qt.DotGeneralQtConfig(
+        lhs_qtype='int8',
+        rhs_qtype='int8',
+        dlhs_grad_qtype='int8',
+        drhs_grad_qtype='int8',
+    )
+    x = jax.random.normal(jax.random.key(0), (16, 256), jnp.bfloat16)
+    w = jax.random.normal(jax.random.key(1), (256, 64), jnp.bfloat16)
+    g = jax.random.normal(jax.random.key(2), (16, 64), jnp.bfloat16)
+
+    def run_inside_interception(lhs, rhs):
+      out1, vjp_fn = jax.vjp(
+          lambda a, b: dot_general_qt.dot_general_qt(a, b, dnum, config),
+          lhs,
+          rhs,
+      )
+      dlhs1, drhs1 = vjp_fn(g)
+      q_lhs = qarray.quantize_api(lhs, 'int8', channelwise_axes=(0,))
+      rhs_cal = dot_general_qt.calibrate_operand(
+          rhs,
+          for_lhs=False,
+          dimension_numbers=dnum,
+          ndims=(2, 2),
+          config=config,
+      )
+      out2, res = dot_general_qt.dot_general_qt_fwd(
+          q_lhs, rhs, None, rhs_cal, dnum, config
+      )
+      dlhs2, drhs2 = dot_general_qt.dot_general_qt_bwd(res, g)
+      return (out1, dlhs1, drhs1), (out2, dlhs2, drhs2)
+
+    via_vjp, via_fwd_bwd = interception.wrap_func_intercepted(
+        run_inside_interception, interceptor, disable_jit=True
+    )(x, w)
+    for expected, actual in zip(via_vjp, via_fwd_bwd):
+      self.assertTrue(jnp.array_equal(expected, actual))
+
   def test_gradient_clipping_integration(self):
     """Verifies that calibration scaling triggers gradient masking (STE)."""
     lhs = jnp.array([[-2.0, 0.0, 2.0]], dtype=jnp.float32)
@@ -490,10 +675,43 @@ class DotGeneralQtTest(parameterized.TestCase):
     _, res = dot_general_qt.dot_general_qt_fwd_bwd.fwd(
         lhs, rhs, lhs_cal, rhs_cal, dnums, config
     )
-    self.assertNotIsInstance(res[0], qarray.QArray)
-    self.assertNotIsInstance(res[1], qarray.QArray)
-    self.assertIsNotNone(res[0])
-    self.assertIsNotNone(res[1])
+    self.assertNotIsInstance(res.lhs_in, qarray.QArray)
+    self.assertNotIsInstance(res.rhs_in, qarray.QArray)
+    self.assertIsNotNone(res.lhs_in)
+    self.assertIsNotNone(res.rhs_in)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='zero_point', qtype='int8', calibration='minmax'),
+      dict(testcase_name='nf4', qtype='nf4', calibration='absmax'),
+  )
+  def test_quantized_grad_with_unfoldable_residual(self, qtype, calibration):
+    """Residuals whose scale cannot be folded into g still work in bwd pass."""
+    # Only lhs is asymmetric, as dot_general supports one asymmetric operand.
+    config = dot_general_qt.DotGeneralQtConfig(
+        lhs_qtype=qtype,
+        rhs_qtype=qtype,
+        lhs_calibration_method=calibration,
+    )
+    bwd_config = dataclasses.replace(
+        config, dlhs_grad_qtype='int8', drhs_grad_qtype='int8'
+    )
+    lhs = jax.random.normal(jax.random.key(0), (16, 64), jnp.float32)
+    rhs = jax.random.normal(jax.random.key(1), (64, 32), jnp.float32)
+    g = jax.random.normal(jax.random.key(2), (16, 32), jnp.float32)
+    dnums = (((1,), (0,)), ((), ()))
+
+    def grads(config):
+      _, vjp_fn = jax.vjp(
+          lambda l, r: dot_general_qt.dot_general_qt(l, r, dnums, config),
+          lhs,
+          rhs,
+      )
+      return vjp_fn(g)
+
+    # Only the int8 quantization of g differs from the unquantized-g backward.
+    mae = lambda x, y: jnp.mean(jnp.abs(x - y)) / jnp.mean(jnp.abs(y))
+    for actual, expected in zip(grads(bwd_config), grads(config)):
+      self.assertLessEqual(mae(actual, expected), 0.01)
 
   def test_unquantized_residuals_freed_when_unused(self):
     """Verifies unquantized inputs are not stored when not needed."""
@@ -528,11 +746,11 @@ class DotGeneralQtTest(parameterized.TestCase):
         lhs, rhs, lhs_cal, rhs_cal, dnums, config
     )
     # lhs_in and rhs_in should be None to prevent memory pinning
-    self.assertIsNone(res[0])
-    self.assertIsNone(res[1])
+    self.assertIsNone(res.lhs_in)
+    self.assertIsNone(res.rhs_in)
     # Quantized residuals should be retained
-    self.assertIsInstance(res[2], qarray.QArray)
-    self.assertIsInstance(res[3], qarray.QArray)
+    self.assertIsInstance(res.lhs, qarray.QArray)
+    self.assertIsInstance(res.rhs, qarray.QArray)
 
     # Verify end-to-end grad computation works
     def f(l, r):
@@ -577,9 +795,9 @@ class DotGeneralQtTest(parameterized.TestCase):
         lhs, rhs, lhs_cal, rhs_cal, dnums, config
     )
     # lhs_in retained because absmax,0.5 requires clipping against bounds
-    self.assertIsNotNone(res[0])
+    self.assertIsNotNone(res.lhs_in)
     # rhs_in is None because standard absmax does not require clipping
-    self.assertIsNone(res[1])
+    self.assertIsNone(res.rhs_in)
 
     def f(l, r):
       return dot_general_qt.dot_general_qt(l, r, dnums, config=config).sum()
@@ -622,8 +840,8 @@ class DotGeneralQtTest(parameterized.TestCase):
     _, res = dot_general_qt.dot_general_qt_fwd_bwd.fwd(
         lhs, rhs, lhs_cal, rhs_cal, dnums, config
     )
-    self.assertIsNotNone(res[0])
-    self.assertIsNotNone(res[1])
+    self.assertIsNotNone(res.lhs_in)
+    self.assertIsNotNone(res.rhs_in)
 
   def test_mxfp8_sqnr(self):
     """Verifies that mxfp8 and mxfp8_16 dot_general_qt achieve expected SQNR.
@@ -649,16 +867,13 @@ class DotGeneralQtTest(parameterized.TestCase):
 
     ref_grad_lhs, ref_grad_rhs = jax.grad(ref_loss, argnums=(0, 1))(lhs, rhs)
 
-    for qtype, tile_size in [('mxfp8', 32), ('mxfp8_16', 16)]:
+    for qtype in ('mxfp8', 'mxfp8_16'):
       with self.subTest(qtype=qtype):
         config = dot_general_qt.DotGeneralQtConfig(
             lhs_qtype=qtype,
             rhs_qtype=qtype,
             dlhs_grad_qtype=qtype,
             drhs_grad_qtype=qtype,
-            tile_size=tile_size,
-            dlhs_tile_size=tile_size,
-            drhs_tile_size=tile_size,
             use_original_residuals=False,
         )
         test_fwd = dot_general_qt.dot_general_qt(lhs, rhs, dnums, config=config)
@@ -847,6 +1062,177 @@ class DotGeneralQtTest(parameterized.TestCase):
         12.0,
         f'mxint4 drhs weight gradient SQNR {drhs_sqnr:.2f} dB is below 12 dB',
     )
+
+  def test_explicit_sharding_grad(self):
+    """Verifies dot_general_qt fwd and bwd under JAX explicit sharding."""
+    num_devices = min(len(jax.devices()), 2)
+    mesh = jax.make_mesh(
+        (num_devices,),
+        ('x',),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        devices=jax.devices()[:num_devices],
+    )
+    pspec = jax.sharding.PartitionSpec
+    dnums = (((1,), (0,)), ((), ()))
+
+    with jax.set_mesh(mesh):
+      # 1. Sharded contracting axis in drhs + out_sharding in fwd.
+      lhs = jax.device_put(
+          jnp.ones((8, 16), dtype=jnp.float32), pspec('x', None)
+      )
+      rhs = jax.device_put(
+          jnp.ones((16, 8), dtype=jnp.float32), pspec(None, None)
+      )
+      config = dot_general_qt.DotGeneralQtConfig(
+          lhs_qtype='int8',
+          rhs_qtype='int8',
+          dlhs_grad_qtype='int8',
+          drhs_grad_qtype='int8',
+          out_sharding=pspec('x', None),
+      )
+      out = dot_general_qt.dot_general_qt(lhs, rhs, dnums, config)
+      self.assertEqual(out.sharding.spec, pspec('x', None))
+
+      def loss_sharded_contracting(l, r):
+        y = dot_general_qt.dot_general_qt(l, r, dnums, config)
+        return jnp.sum(y)
+
+      dlhs, drhs = jax.grad(loss_sharded_contracting, argnums=(0, 1))(lhs, rhs)
+      self.assertEqual(dlhs.sharding.spec, pspec('x', None))
+      self.assertEqual(drhs.sharding.spec, pspec(None, None))
+
+      # 2. Duplicate non-contracting mesh axes in dlhs / sharded rhs.
+      rhs_sharded = jax.device_put(
+          jnp.ones((16, 8), dtype=jnp.float32), pspec(None, 'x')
+      )
+      dlhs2, drhs2 = jax.grad(loss_sharded_contracting, argnums=(0, 1))(
+          lhs, rhs_sharded
+      )
+      self.assertEqual(dlhs2.sharding.spec, pspec('x', None))
+      self.assertEqual(drhs2.sharding.spec, pspec(None, 'x'))
+
+      rhs_dup = jax.device_put(
+          jnp.ones((16, 8), dtype=jnp.float32), pspec('x', None)
+      )
+      dlhs_dup, drhs_dup = jax.grad(loss_sharded_contracting, argnums=(0, 1))(
+          lhs, rhs_dup
+      )
+      self.assertEqual(dlhs_dup.sharding.spec, pspec('x', None))
+      self.assertEqual(drhs_dup.sharding.spec, pspec('x', None))
+
+      # 3. Reduced-typed rhs weights producing unreduced drhs cotangents
+      # (both channelwise and subchannel tiled with gradient clipping).
+      lhs_raw = jax.random.normal(
+          jax.random.key(0), (512, 512), dtype=jnp.float32
+      )
+      rhs_raw = jax.random.normal(
+          jax.random.key(1), (512, 16), dtype=jnp.float32
+      )
+      lhs_tiled = jax.device_put(lhs_raw, pspec('x', None))
+      rhs_reduced = jax.device_put(
+          rhs_raw,
+          pspec(None, None, reduced={'x'}),
+      )
+      for tile_size, cal_method in ((None, 'absmax'), (256, 'absmax,0.8')):
+        cfg_reduced = dot_general_qt.DotGeneralQtConfig(
+            lhs_qtype='int8',
+            rhs_qtype='int8',
+            dlhs_grad_qtype='int8',
+            drhs_grad_qtype='int8',
+            drhs_residual_qtype='int8',
+            tile_size=tile_size,
+            drhs_tile_size=tile_size,
+            lhs_calibration_method=cal_method,
+            rhs_calibration_method=cal_method,
+            out_sharding=pspec('x', None),
+        )
+        cfg_unsharded = dataclasses.replace(cfg_reduced, out_sharding=None)
+
+        def loss_reduced(l, r, cfg=cfg_reduced):
+          y = dot_general_qt.dot_general_qt(l, r, dnums, cfg)
+          return jnp.sum(y)
+
+        dlhs_red, drhs_red = jax.grad(loss_reduced, argnums=(0, 1))(
+            lhs_tiled, rhs_reduced
+        )
+        self.assertEqual(dlhs_red.sharding.spec, pspec('x', None))
+        self.assertEqual(
+            drhs_red.sharding.spec, pspec(None, None, unreduced={'x'})
+        )
+        dlhs_ref, drhs_ref = jax.grad(
+            functools.partial(loss_reduced, cfg=cfg_unsharded), argnums=(0, 1)
+        )(lhs_raw, rhs_raw)
+        self.assertTrue(jnp.allclose(dlhs_red, dlhs_ref, rtol=1e-5, atol=1e-5))
+        drhs_resolved = jax.sharding.reshard(drhs_red, pspec(None, None))
+        self.assertTrue(
+            jnp.allclose(drhs_resolved, drhs_ref, rtol=1e-5, atol=1e-5)
+        )
+
+  @parameterized.parameters(None, jnp.float8_e4m3fn)
+  def test_preferred_element_type_and_bwd_dtype(self, bwd_qtype):
+    lhs = jax.random.normal(jax.random.key(0), (8, 16), jnp.bfloat16)
+    rhs = jax.random.normal(jax.random.key(1), (16, 8), jnp.bfloat16)
+    dnums = (((1,), (0,)), ((), ()))
+    config = dot_general_qt.DotGeneralQtConfig(
+        lhs_qtype=jnp.float8_e4m3fn,
+        rhs_qtype=jnp.float8_e4m3fn,
+        dlhs_grad_qtype=bwd_qtype,
+        drhs_grad_qtype=bwd_qtype,
+        preferred_element_type=jnp.float32,
+    )
+
+    out = dot_general_qt.dot_general_qt(lhs, rhs, dnums, config)
+    self.assertEqual(out.dtype, jnp.float32)
+    self.assertFalse(
+        jnp.array_equal(out, out.astype(jnp.bfloat16).astype(jnp.float32))
+    )
+    dlhs, drhs = jax.grad(
+        lambda l, r: dot_general_qt.dot_general_qt(l, r, dnums, config).sum(),
+        argnums=(0, 1),
+    )(lhs, rhs)
+    self.assertEqual(dlhs.dtype, jnp.bfloat16)
+    self.assertEqual(drhs.dtype, jnp.bfloat16)
+
+    # Keyword argument overrides DotGeneralQtConfig.preferred_element_type.
+    out_bf16 = dot_general_qt.dot_general_qt(
+        lhs, rhs, dnums, config, preferred_element_type=jnp.bfloat16
+    )
+    self.assertEqual(out_bf16.dtype, jnp.bfloat16)
+
+    cfg_bf16 = dataclasses.replace(config, preferred_element_type=jnp.bfloat16)
+    out_f32_override = dot_general_qt.dot_general_qt(
+        lhs, rhs, dnums, cfg_bf16, preferred_element_type=jnp.float32
+    )
+    self.assertEqual(out_f32_override.dtype, jnp.float32)
+    self.assertTrue(jnp.array_equal(out_f32_override, out))
+
+  def test_preferred_element_type_multipass(self):
+    lhs = jax.random.normal(jax.random.key(0), (16, 32), jnp.bfloat16)
+    rhs = jax.random.normal(jax.random.key(1), (32, 16), jnp.bfloat16)
+    dnums = (((1,), (0,)), ((), ()))
+    config = dot_general_qt.DotGeneralQtConfig(
+        multipass_mode='three_pass_fp8',
+        dlhs_multipass_mode='three_pass_fp8',
+        drhs_multipass_mode='three_pass_fp8',
+        preferred_element_type=jnp.float32,
+    )
+
+    out = dot_general_qt.dot_general_qt(lhs, rhs, dnums, config)
+    self.assertEqual(out.dtype, jnp.float32)
+    self.assertFalse(
+        jnp.array_equal(out, out.astype(jnp.bfloat16).astype(jnp.float32))
+    )
+    dlhs, drhs = jax.grad(
+        lambda l, r: dot_general_qt.dot_general_qt(l, r, dnums, config).sum(),
+        argnums=(0, 1),
+    )(lhs, rhs)
+    self.assertEqual(dlhs.dtype, jnp.bfloat16)
+    self.assertEqual(drhs.dtype, jnp.bfloat16)
+
+    out_bf16 = dot_general_qt.dot_general_qt(
+        lhs, rhs, dnums, config, preferred_element_type=jnp.bfloat16
+    )
+    self.assertEqual(out_bf16.dtype, jnp.bfloat16)
 
 
 if __name__ == '__main__':

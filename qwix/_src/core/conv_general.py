@@ -65,6 +65,48 @@ def get_transpose(
   return transpose  # pyrefly: ignore[bad-return]
 
 
+def apply_scale_to_output(
+    out: jax.Array,
+    scale: jax.Array,
+    dimension_numbers: jax.lax.ConvDimensionNumbers,
+    *,
+    for_lhs: bool,
+    batch_group_count: int = 1,
+) -> jax.Array:
+  """Applies a forward lhs or rhs scale to a conv output-shaped array.
+
+  With `batch_group_count > 1`, the conv splits the lhs batch of size `B` into
+  `batch_group_count` groups, so the output batch has size `B //
+  batch_group_count` and the output feature dimension is ordered by group. A
+  per-example lhs scale (lhs batch size `B`) therefore cannot be broadcast to
+  the output batch directly; it is split into `(batch_group_count, B //
+  batch_group_count)`, with the group factor mapped to the output feature
+  dimension and the rest to the output batch dimension. A per-tensor lhs scale
+  (lhs batch size 1) broadcasts as usual.
+
+  Args:
+    out: Output-shaped array to scale.
+    scale: Forward quantization scale for lhs or rhs.
+    dimension_numbers: Normalized convolution dimension numbers.
+    for_lhs: Whether `scale` belongs to the lhs operand rather than rhs.
+    batch_group_count: Batch group count of the convolution.
+
+  Returns:
+    `out` multiplied by `scale` broadcast across the appropriate output axes.
+  """
+  lhs_batch_axis = dimension_numbers.lhs_spec[0]
+  if for_lhs and batch_group_count > 1 and scale.shape[lhs_batch_axis] > 1:
+    out_batch_size = out.shape[dimension_numbers.out_spec[0]]
+    scale = qarray.split_axis(scale, {lhs_batch_axis: out_batch_size})
+    transpose: list[int | None] = [None] * out.ndim
+    transpose[dimension_numbers.out_spec[1]] = lhs_batch_axis
+    transpose[dimension_numbers.out_spec[0]] = lhs_batch_axis + 1
+  else:
+    transpose = get_transpose(dimension_numbers, for_lhs=for_lhs)
+  scale = qarray.transpose_array(scale, transpose)
+  return qarray.call_with_generic_broadcast(jnp.multiply, out, scale)
+
+
 def _slow_conv_general_dilated(
     lhs: qarray.MaybeQArray,
     rhs: qarray.MaybeQArray,
@@ -84,6 +126,12 @@ def _slow_conv_general_dilated(
     lhs = qarray.dequantize(lhs)
   if isinstance(rhs, qarray.QArray):
     rhs = qarray.dequantize(rhs)
+  if lhs.dtype != rhs.dtype:
+    _, common_dtype = qarray.get_accumulator_and_result_type(
+        lhs, rhs, preferred_element_type=None
+    )
+    lhs = lhs.astype(common_dtype)
+    rhs = rhs.astype(common_dtype)
   return jax.lax.conv_general_dilated(
       lhs,
       rhs,
@@ -126,7 +174,11 @@ def _fast_conv_general_dilated(
     lhs_scale = lhs.scale
     lhs_zero_point = lhs.zero_point
     if qarray.get_tiled_axes(lhs):
-      raise ValueError('subchannel is not supported for conv_general_dilated.')
+      raise ValueError(
+          'Subchannel quantization is not supported for conv_general_dilated'
+          f' (lhs tiled axes: {qarray.get_tiled_axes(lhs)}). Only per-tensor or'
+          ' per-channel quantization is supported for convolutions.'
+      )
   else:
     lhs_value = lhs
     lhs_scale = None
@@ -137,7 +189,11 @@ def _fast_conv_general_dilated(
     rhs_scale = rhs.scale
     rhs_zero_point = rhs.zero_point
     if qarray.get_tiled_axes(rhs):
-      raise ValueError('subchannel is not supported for conv_general_dilated.')
+      raise ValueError(
+          'Subchannel quantization is not supported for conv_general_dilated'
+          f' (rhs tiled axes: {qarray.get_tiled_axes(rhs)}). Only per-tensor or'
+          ' per-channel quantization is supported for convolutions.'
+      )
   else:
     rhs_value = rhs
     rhs_scale = None
@@ -175,16 +231,32 @@ def _fast_conv_general_dilated(
     )
 
   if lhs_scale is not None:
-    transpose = get_transpose(dimension_numbers, for_lhs=True)
-    lhs_scale = qarray.transpose_array(lhs_scale, transpose)
-    res = qarray.call_with_generic_broadcast(jnp.multiply, res, lhs_scale)
+    res = apply_scale_to_output(
+        res,
+        lhs_scale,
+        dimension_numbers,
+        for_lhs=True,
+        batch_group_count=batch_group_count,
+    )
 
   if rhs_scale is not None:
-    transpose = get_transpose(dimension_numbers, for_lhs=False)
-    rhs_scale = qarray.transpose_array(rhs_scale, transpose)
-    res = qarray.call_with_generic_broadcast(jnp.multiply, res, rhs_scale)
+    res = apply_scale_to_output(
+        res, rhs_scale, dimension_numbers, for_lhs=False
+    )
 
   return res.astype(result_type)
+
+
+def _get_device_platform() -> str:
+  """Returns the abstract mesh's device platform, else the default backend's."""
+  if (ad := jax.sharding.get_abstract_mesh().abstract_device) is not None:
+    return ad.platform
+  return jax.devices()[0].platform
+
+
+def _is_integer_operand(x: qarray.MaybeQArray) -> bool:
+  dtype = x.qvalue.dtype if isinstance(x, qarray.QArray) else x.dtype
+  return jnp.issubdtype(dtype, jnp.integer)
 
 
 def conv_general_dilated(
@@ -234,9 +306,23 @@ def conv_general_dilated(
   use_fast_path = True
 
   for x in (lhs, rhs):
-    if isinstance(x, jax.Array) and numerics.should_quantize(x.dtype):
+    if isinstance(x, qarray.QArray):
+      if not numerics.can_dequant_on_output(x.qtype):
+        use_fast_path = False
+        break
+    elif isinstance(x, jax.Array) and numerics.should_quantize(x.dtype):
       use_fast_path = False
       break
+
+  # CuDNN does not support integer convolutions with int32 output on GPU.
+  if (
+      use_fast_path
+      and _get_device_platform() == 'gpu'
+      and (isinstance(lhs, qarray.QArray) or isinstance(rhs, qarray.QArray))
+      and _is_integer_operand(lhs)
+      and _is_integer_operand(rhs)
+  ):
+    use_fast_path = False
 
   if use_fast_path:
     return _fast_conv_general_dilated(

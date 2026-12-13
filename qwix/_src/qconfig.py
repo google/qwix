@@ -58,10 +58,9 @@ class QuantizationRule:
   # If it's a float, it must be "1 / tile_count" and the actual tile size will
   # be round(axis_size * tile_size).
   # Microscaled formats (mxfp8, mxfp4, ...) have a fixed block size, which
-  # tile_size must equal if set. In PTQ and QLoRA it can stay unset: each
+  # tile_size must equal if set. In PTQ, QLoRA, and QT it can stay unset: each
   # microscaled operand uses its block size and the other operand is not
   # tiled, e.g. per-token activations with MXFP4 weights.
-  # TODO(siyuez): Apply the same default in QT.
   tile_size: int | float | None = None
 
   # If set, enable static-range quantization for input activations. Quantization
@@ -96,11 +95,38 @@ class QuantizationRule:
   # per-channel scales and this config is ignored.
   act_batch_axes: Collection[int] = (0,)
 
+  # If set, apply N:M structured sparsity to weights along their contracting
+  # axis, in format of <n>:<m>, e.g. "1:4" keeps one of every four weights.
+  weight_sparsity: str | None = None
+
+  # If True, prune weights using `get_sparsity_mask` before compressing in PTQ;
+  # if False, verify that weights already satisfy `weight_sparsity`.
+  weight_sparsity_prune: bool = False
+
 
 def get_current_rule(op_name: str) -> QuantizationRule | None:
   """Returns the current quantization rule if intercepted, or None otherwise."""
   del op_name
   return None
+
+
+def check_unsupported_options(op: str, options: dict[str, Any]) -> None:
+  """Raises if `options` sets an option that a quantized op must not ignore.
+
+  A provider op takes the options of the intercepted JAX function that it does
+  not implement as `**kwargs`, so that options added by newer JAX versions need
+  no change in Qwix. It passes them through to JAX when not quantizing. When
+  quantizing, it calls this function and ignores the rest, like `precision`:
+  Qwix cannot tell whether the user set an option that it does not know, as
+  JAX's own callers also pass computed values, e.g. `jnp.dot` does so for
+  `preferred_element_type`.
+
+  Args:
+    op: The description of the op for the error message.
+    options: The options that the op does not implement.
+  """
+  if options.get('reduction_order') is not None:
+    raise NotImplementedError(f'{op} does not support reduction_order.')
 
 
 class QuantizationProvider:
@@ -109,6 +135,8 @@ class QuantizationProvider:
   A provider can be either explicitly called by model authors, or implicitly
   injected into the model by using interception.py.
   """
+
+  _supports_weight_sparsity: bool = False
 
   def __init__(
       self, rules: Sequence[QuantizationRule], *, disable_jit: bool = False
@@ -133,6 +161,15 @@ class QuantizationProvider:
           'but act_qtype is None. Please either unset act_static_scale, '
           f'or set act_qtype to enable activation quantization. (Rule: {rule})'
       )
+    if rule.weight_sparsity_prune and rule.weight_sparsity is None:
+      raise ValueError(
+          'Invalid rule: weight_sparsity_prune=True requires weight_sparsity'
+          f' to be set. (Rule: {rule})'
+      )
+    if rule.weight_sparsity is not None and not self._supports_weight_sparsity:
+      raise NotImplementedError(
+          f'{type(self).__name__} does not support weight_sparsity.'
+      )
     if rule.act_static_scale is None:
       rule = dataclasses.replace(rule, act_static_scale=False)
     if rule.act_calibration_method is None:
@@ -143,8 +180,13 @@ class QuantizationProvider:
     """Returns the intercept map for interception.wrap_func_intercepted."""
     # Common functions that are intercepted by all quantization providers.
     intercept_map = {
+        # get_current_rule.__code__ is patched, so this fallback queries inner
+        # providers while self is disabled on the current thread.
         'qwix._src.qconfig.get_current_rule': (
-            lambda op: self._get_current_rule_and_op_id(op, only_rule=True)[0]
+            lambda op_name: self._get_current_rule_and_op_id(
+                op_name, only_rule=True
+            )[0]
+            or get_current_rule(op_name)
         )
     }
     if interception.has_attribute('jax.experimental.pallas.pallas_call'):
@@ -257,8 +299,11 @@ class QuantizationProvider:
     """
     if not self._initial_run_complete:
       raise ValueError(
-          'Quantization is not completed yet. Please call `quantize_model`'
-          ' before calling `get_unused_rules`.'
+          'Quantization is not complete yet. Cannot determine unused rules'
+          ' before model execution. In Linen, run a forward pass with'
+          ' model.apply(...) or model.init(...) before calling'
+          ' get_unused_rules(). In NNX, call quantize_model(..., dummy_inputs)'
+          ' or run the model once.'
       )
     return [
         self._rules[i]

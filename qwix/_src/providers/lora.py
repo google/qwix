@@ -172,6 +172,7 @@ def _compute_lora_delta(
     remain_shape: typing.Shape,
     rank: int,
     precision: jax.lax.PrecisionLike = None,
+    preferred_element_type: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """Computes the raw LoRA delta."""
 
@@ -187,6 +188,7 @@ def _compute_lora_delta(
       lora_a_reshaped,
       ((lhs_ca, lora_a_contract_axes), (lhs_ba, delta_batch_axes)),
       precision=precision,
+      preferred_element_type=preferred_element_type,
   )
 
   # delta = delta_a @ lora_b
@@ -201,6 +203,7 @@ def _compute_lora_delta(
           (delta_batch_axes, delta_batch_axes),
       ),
       precision=precision,
+      preferred_element_type=preferred_element_type,
   )
   return delta
 
@@ -243,6 +246,7 @@ class LoraProvider(boxed_param.BoxedParamProvider):
       precision: jax.lax.PrecisionLike = None,
       preferred_element_type: jax.typing.DTypeLike | None = None,
       out_sharding: jax.sharding.NamedSharding | None = None,
+      **kwargs: Any,
   ) -> jax.Array:
     """LoRA dot_general."""
     res = super().dot_general(
@@ -252,6 +256,7 @@ class LoraProvider(boxed_param.BoxedParamProvider):
         precision,
         preferred_element_type,
         out_sharding=out_sharding,
+        **kwargs,
     )
 
     rule, _ = self._get_current_rule_and_op_id(
@@ -263,6 +268,7 @@ class LoraProvider(boxed_param.BoxedParamProvider):
     weight_name = flax_util.find_param(rhs, boxed_param.WithAux)
     if weight_name is None:  # rhs is not a weight.
       return res
+    qconfig.check_unsupported_options('LoRA dot_general', kwargs)
 
     (lhs_ca, rhs_ca), (lhs_ba, rhs_ba) = dimension_numbers
 
@@ -312,6 +318,7 @@ class LoraProvider(boxed_param.BoxedParamProvider):
         remain_shape,
         rule.rank,
         precision=precision,
+        preferred_element_type=preferred_element_type,
     )
 
     return res + delta * (rule.alpha / rule.rank)
@@ -384,6 +391,7 @@ class LoraProvider(boxed_param.BoxedParamProvider):
       precision: jax.lax.PrecisionLike = None,
       preferred_element_type: jax.typing.DTypeLike | None = None,
       out_sharding=None,
+      **kwargs: Any,
   ) -> jax.Array:
     """LoRA conv_general_dilated."""
     res = super().conv_general_dilated(
@@ -399,6 +407,7 @@ class LoraProvider(boxed_param.BoxedParamProvider):
         precision=precision,
         preferred_element_type=preferred_element_type,
         out_sharding=out_sharding,
+        **kwargs,
     )
 
     rule, _ = self._get_current_rule_and_op_id(
@@ -409,6 +418,7 @@ class LoraProvider(boxed_param.BoxedParamProvider):
 
     weight_name = flax_util.find_param(rhs, boxed_param.WithAux)
     assert weight_name is not None, 'rhs must be a weight.'
+    qconfig.check_unsupported_options('LoRA conv_general_dilated', kwargs)
 
     dimension_numbers = jax.lax.conv_dimension_numbers(
         lhs.shape, rhs.shape, dimension_numbers

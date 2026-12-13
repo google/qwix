@@ -209,6 +209,16 @@ def rewriting_take(array: QArray, idx) -> QArray:
   return jax.tree.map(take, array)
 
 
+def _is_broadcastable_shape(
+    qvalue_shape: tuple[int, ...], param_shape: tuple[int, ...]
+) -> bool:
+  """Returns whether `param_shape` divides `qvalue_shape` (zero-safe)."""
+  return all(
+      (a == 0 and b in (0, 1)) or (a > 0 and b > 0 and a % b == 0)
+      for a, b in zip(qvalue_shape, param_shape)
+  )
+
+
 def validate_qarray(array: QArray):
   """Validates the internal consistency of a QArray."""
   if not isinstance(array.qvalue, jax.Array):
@@ -218,7 +228,7 @@ def validate_qarray(array: QArray):
         f'Scale {array.scale.shape} should have the same rank as qvalue'
         f' {array.qvalue.shape}.'
     )
-  if not all(a % b == 0 for a, b in zip(array.qvalue.shape, array.scale.shape)):
+  if not _is_broadcastable_shape(array.qvalue.shape, array.scale.shape):
     raise ValueError(
         f'Scale {array.scale.shape} should be broadcastable to qvalue'
         f' {array.qvalue.shape}.'
@@ -233,9 +243,7 @@ def validate_qarray(array: QArray):
           f'Zero point {array.zero_point.shape} should have the same rank as'
           f' qvalue {array.qvalue.shape}.'
       )
-    if not all(
-        a % b == 0 for a, b in zip(array.qvalue.shape, array.zero_point.shape)
-    ):
+    if not _is_broadcastable_shape(array.qvalue.shape, array.zero_point.shape):
       raise ValueError(
           f'Zero point {array.zero_point.shape} should be broadcastable to'
           f' qvalue {array.qvalue.shape}.'
@@ -253,7 +261,10 @@ def validate_qarray(array: QArray):
 
 
 def sparsify(array: jax.Array, how: sparsity.SparsityRule) -> jax.Array:
-  """Applies N:M sparsity to a dense array.
+  """DEPRECATED: Applies N:M sparsity to a dense array.
+
+  Legacy sparsity paths are scheduled for removal. Do not add new callers
+  or dependencies.
 
   N:M sparsity ensures that at most N values are non-zero in each block of M
   consecutive values. Sparsity is based on magnitude.
@@ -518,14 +529,30 @@ def calibrate(array: jax.Array, how: HowToQuantize) -> dict[str, jax.Array]:
       raise ValueError('The range must contain 0 and be non-empty.')
     # Fixed calibration is always per-tensor.
     shape = tuple(1 for _ in shape)
+    out_sharding = None
+    if array_reduced := _get_reduced(array):
+      out_sharding = jax.sharding.PartitionSpec(
+          *(None,) * len(shape), reduced=array_reduced
+      )
     if args[0] + args[1] == 0:
-      return {'absmax': jnp.full(shape, args[1], array.dtype)}
+      return {
+          'absmax': jnp.full(
+              shape, args[1], array.dtype, out_sharding=out_sharding
+          )
+      }
     return {
-        'min': jnp.full(shape, args[0], array.dtype),
-        'max': jnp.full(shape, args[1], array.dtype),
+        'min': jnp.full(shape, args[0], array.dtype, out_sharding=out_sharding),
+        'max': jnp.full(shape, args[1], array.dtype, out_sharding=out_sharding),
     }
   else:
     raise ValueError(f'Unsupported calibration: {how.calibration_method}')
+
+
+def replace_subnormal_scale(scale: jax.Array) -> jax.Array:
+  """Replaces zero and subnormal scales (flushed to 0 on TPU) with 1.0."""
+  return jnp.where(
+      scale < jnp.finfo(scale.dtype).tiny, jnp.ones_like(scale), scale
+  )
 
 
 def compute_scale_zero_point(
@@ -543,17 +570,14 @@ def compute_scale_zero_point(
   """
   if 'min' in calibration and 'max' in calibration:
     qmin, qmax = numerics.get_asymmetric_bound(qtype)
-    scale = (calibration['max'] - calibration['min']) / (qmax - qmin)
-    tiny_sqrt = jnp.sqrt(jnp.finfo(scale.dtype).tiny)
-    scale = jnp.where(scale < tiny_sqrt, jnp.ones_like(scale), scale)
+    scale = replace_subnormal_scale(
+        (calibration['max'] - calibration['min']) / (qmax - qmin)
+    )
     zero_point = qmin - calibration['min'] / scale
     zero_point = numerics.convert_to(zero_point, qtype)
   elif 'absmax' in calibration:
     qmax = numerics.get_symmetric_bound(qtype)
-    scale = calibration['absmax'] / qmax
-    # Maybe adding an epsilon (1e-7) is faster?
-    tiny_sqrt = jnp.sqrt(jnp.finfo(scale.dtype).tiny)
-    scale = jnp.where(scale < tiny_sqrt, jnp.ones_like(scale), scale)
+    scale = replace_subnormal_scale(calibration['absmax'] / qmax)
     zero_point = None
   else:
     raise ValueError(f'Unsupported calibration: {calibration}')
@@ -593,6 +617,9 @@ def compute_scale_zero_point(
     scale = jnp.where(scale > 0, scale_pow2, scale)
   elif qtype == 'nvfp4':
     scale = numerics.convert_to(scale, jnp.float8_e4m3fn).astype(scale.dtype)
+    # Scales at or below 2**-10 round to 0 in float8_e4m3fn. Use 1.0 instead so
+    # quantization does not divide by 0; such rows quantize to 0 in fp4.
+    scale = jnp.where(scale == 0, jnp.ones_like(scale), scale)
   return scale, zero_point
 
 
@@ -601,6 +628,23 @@ def compute_scale_zero_point(
 # some cases (e.g., under certain fusion patterns), but could be less accurate
 # due to potential precision loss in the reciprocal.
 USE_RECIPROCAL_FOR_QUANTIZATION = False
+
+
+def _get_reduced(x: jax.Array) -> frozenset[str]:
+  """Returns the reduced mesh axes of x if it is a jax.Array."""
+  if isinstance(x, jax.Array):
+    return jax.typeof(x).sharding.spec.reduced
+  return frozenset()
+
+
+def _align_reduced(x: jax.Array, reduced: frozenset[str]) -> jax.Array:
+  """Aligns x's reduced mesh axes with the given reduced set."""
+  if not isinstance(x, jax.Array):
+    return x
+  spec = jax.typeof(x).sharding.spec
+  if spec.reduced != reduced:
+    return jax.sharding.reshard(x, spec.update(reduced=reduced))
+  return x
 
 
 def quantize_with_scale_zero_point(
@@ -624,15 +668,22 @@ def quantize_with_scale_zero_point(
     The quantized array.
   """
   if not numerics.should_quantize(array.dtype):
-    raise ValueError(f'Refuse to quantize: {array.dtype}')
+    raise ValueError(
+        f'Cannot quantize array of dtype {array.dtype}. Supported input dtypes'
+        ' for quantization are bfloat16, float16, float32, and float64.'
+    )
   if zero_point is not None and zero_point.shape != scale.shape:
     raise ValueError(
-        f'Expect zero_point shape {scale.shape} but got {zero_point.shape}'
+        f'Expected zero_point shape {scale.shape} to match scale shape,'
+        f' but got {zero_point.shape}.'
     )
 
   # Ensure that the scale has the same dtype as the fp array, because
   # dequantize() uses the scale dtype to reconstruct the original array.
-  scale = scale.astype(array.dtype)
+  array_reduced = _get_reduced(array)
+  scale = _align_reduced(scale.astype(array.dtype), array_reduced)
+  if zero_point is not None:
+    zero_point = _align_reduced(zero_point, array_reduced)
 
   if USE_RECIPROCAL_FOR_QUANTIZATION:
     inv_scale = jnp.reciprocal(scale)
@@ -795,13 +846,17 @@ def clip_gradient_to_calibration(
         f'Got keys: {list(calibration.keys())}'
     )
 
+  array_reduced = _get_reduced(array)
+  lower = _align_reduced(lower, array_reduced)
+  upper = _align_reduced(upper, array_reduced)
+
   # Apply mask using generic broadcasting to handle tiling automatically.
   # call_with_generic_broadcast handles the (N,) vs (N/TileSize,) shape logic.
   mask_lower = call_with_generic_broadcast(jnp.greater_equal, array, lower)
   mask_upper = call_with_generic_broadcast(jnp.less_equal, array, upper)
-  mask = mask_lower & mask_upper
+  mask = _align_reduced(mask_lower & mask_upper, _get_reduced(g))
 
-  return jnp.where(mask, g, 0.0)
+  return jnp.where(mask, g, jnp.zeros_like(g))
 
 
 def get_accumulator_and_result_type(

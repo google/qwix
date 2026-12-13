@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from typing import Collection, Mapping
 
 from absl.testing import absltest
@@ -22,6 +23,7 @@ from qwix._src.core import numerics
 from qwix._src.core import qarray
 from qwix._src.core import sparsity
 
+os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=4'
 jax.config.update('jax_threefry_partitionable', False)
 
 
@@ -176,7 +178,8 @@ class QArrayTest(parameterized.TestCase):
     self.assertEqual(q_array.qvalue.shape, array_shape)
 
     mae = jnp.abs(array - dq_array).mean() / jnp.abs(array).mean()
-    self.assertAlmostEqual(mae, expected_mae, places=5)
+    # 1-2 bfloat16 ULPs (~4.9e-4 at 0.12) across uniform PRNG grid shifts.
+    self.assertAlmostEqual(mae, expected_mae, delta=1e-3)
 
   @parameterized.named_parameters(
       dict(
@@ -291,6 +294,37 @@ class QArrayTest(parameterized.TestCase):
               scale=jnp.ones((10, 3), jnp.float32),
           )
       )
+
+    with self.subTest('validate_zero_size'):
+      qarray.validate_qarray(
+          qarray.QArray(
+              qvalue=jnp.zeros((0, 4), jnp.int8),
+              scale=jnp.zeros((0, 1), jnp.float32),
+          )
+      )
+      qarray.validate_qarray(
+          qarray.QArray(
+              qvalue=jnp.zeros((0, 4), jnp.int8),
+              scale=jnp.ones((1, 1), jnp.float32),
+          )
+      )
+      for bad_qa in (
+          qarray.QArray(
+              qvalue=jnp.zeros((4, 4), jnp.int8),
+              scale=jnp.zeros((0, 1), jnp.float32),
+          ),
+          qarray.QArray(
+              qvalue=jnp.zeros((0, 4), jnp.int8),
+              scale=jnp.ones((2, 1), jnp.float32),
+          ),
+          qarray.QArray(
+              qvalue=jnp.zeros((4, 4), jnp.int8),
+              scale=jnp.ones((1, 1), jnp.float32),
+              zero_point=jnp.zeros((0, 1), jnp.int8),
+          ),
+      ):
+        with self.assertRaisesRegex(ValueError, 'broadcastable'):
+          qarray.validate_qarray(bad_qa)
 
     with self.subTest('swapaxes'):
       swapaxes_array = q_array.swapaxes(1, 2)
@@ -474,6 +508,64 @@ class QArrayTest(parameterized.TestCase):
     finally:
       qarray.compute_scale_zero_point = original_compute
       qarray.USE_RECIPROCAL_FOR_QUANTIZATION = original_reciprocal
+
+  @parameterized.product(
+      dtype=[jnp.float32, jnp.bfloat16],
+      qtype=[jnp.float8_e5m2, jnp.float8_e4m3fn, jnp.int8],
+      absmax=[1e-15, 1e-30],
+      use_reciprocal=[False, True],
+  )
+  def test_quantize_small_normal_rows_not_flushed(
+      self, dtype, qtype, absmax, use_reciprocal
+  ):
+    # Rows with tiny but normal scales, e.g. backward gradients, must keep their
+    # values instead of quantizing to all zeros.
+    x = jax.random.normal(jax.random.key(0), (4, 64), jnp.float32)
+    x = (x / jnp.max(jnp.abs(x), axis=1, keepdims=True) * absmax).astype(dtype)
+    how = qarray.HowToQuantize(qtype=qtype, channelwise_axes=[0])
+    original_reciprocal = qarray.USE_RECIPROCAL_FOR_QUANTIZATION
+    qarray.USE_RECIPROCAL_FOR_QUANTIZATION = use_reciprocal
+    try:
+      q_array = qarray.quantize(x, how)
+    finally:
+      qarray.USE_RECIPROCAL_FOR_QUANTIZATION = original_reciprocal
+    # Normalize by absmax first; squaring 1e-30 values would underflow.
+    x = x.astype(jnp.float32) / absmax
+    error = qarray.dequantize(q_array).astype(jnp.float32) / absmax - x
+    self.assertLess(jnp.linalg.norm(error) / jnp.linalg.norm(x), 0.1)
+
+  @parameterized.product(
+      dtype=[jnp.float32, jnp.bfloat16, jnp.float16],
+      calibration_method=['absmax', 'minmax'],
+  )
+  def test_quantize_small_normal_rows_int8(self, dtype, calibration_method):
+    # Covers the asymmetric branch and float16, whose scales reach
+    # [tiny, sqrt(tiny)) with ordinary values (absmax 0.1 for int8).
+    absmax = 0.1 if dtype == jnp.float16 else 1e-30
+    x = jax.random.normal(jax.random.key(0), (4, 64), jnp.float32)
+    x = (x / jnp.max(jnp.abs(x), axis=1, keepdims=True) * absmax).astype(dtype)
+    how = qarray.HowToQuantize(
+        qtype=jnp.int8,
+        channelwise_axes=[0],
+        calibration_method=calibration_method,
+    )
+    q_array = qarray.quantize(x, how)
+    x = x.astype(jnp.float32) / absmax
+    error = qarray.dequantize(q_array).astype(jnp.float32) / absmax - x
+    self.assertLess(jnp.linalg.norm(error) / jnp.linalg.norm(x), 0.1)
+
+  @parameterized.parameters(0.0, 1e-15, 1e-30)
+  def test_quantize_nvfp4_underflowing_scale(self, absmax):
+    # The float8_e4m3fn scale of these rows underflows to 0. They must
+    # quantize to 0 without dividing by 0, including the zero element.
+    x = jnp.zeros((2, 16), jnp.float32).at[1, 1:].set(absmax)
+    how = qarray.HowToQuantize(
+        qtype='nvfp4', channelwise_axes=[0], tiled_axes={1: 16}
+    )
+    with jax.debug_nans(True):
+      q_array = qarray.quantize(x, how)
+      dequantized = qarray.dequantize(q_array)
+    self.assertTrue(jnp.all(dequantized == 0))
 
   def test_mxfp_tile_size_validation(self):
     with self.assertRaisesRegex(
@@ -694,6 +786,47 @@ class QArrayTest(parameterized.TestCase):
     self.assertGreater(
         sqnr, 15.0, f'mxint4 SQNR {sqnr:.2f} dB is below expected 15 dB'
     )
+
+  @parameterized.parameters('absmax', 'minmax', 'rms,7', 'fixed,-3,3')
+  def test_explicit_sharding_reduced(self, calibration_method: str):
+    mesh = jax.make_mesh(
+        (2,),
+        ('x',),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        devices=jax.devices()[:2],
+    )
+    reduced_spec = jax.sharding.PartitionSpec(None, None, reduced={'x'})
+    unreduced_spec = jax.sharding.PartitionSpec(None, None, unreduced={'x'})
+    with jax.set_mesh(mesh):
+      w = jax.device_put(
+          self._make_array(
+              (16, 32), asymmetric=(calibration_method == 'minmax')
+          ),
+          reduced_spec,
+      )
+      for tiled_axes in ({}, {0: 8}):
+        how = qarray.HowToQuantize(
+            qtype=jnp.int8,
+            channelwise_axes=[1],
+            tiled_axes=tiled_axes,
+            calibration_method=calibration_method,
+        )
+        qw = qarray.quantize(w, how)
+        self.assertEqual(qw.qvalue.sharding.spec.reduced, frozenset({'x'}))
+        self.assertEqual(qw.scale.sharding.spec.reduced, frozenset({'x'}))
+        if qw.zero_point is not None:
+          self.assertEqual(
+              qw.zero_point.sharding.spec.reduced, frozenset({'x'})
+          )
+        dq = qarray.dequantize(qw)
+        self.assertEqual(dq.sharding.spec.reduced, frozenset({'x'}))
+
+        calibration = qarray.calibrate(w, how)
+        g_unreduced = jax.device_put(jnp.ones_like(w), unreduced_spec)
+        clipped = qarray.clip_gradient_to_calibration(
+            g_unreduced, w, calibration, how.calibration_method
+        )
+        self.assertEqual(clipped.sharding.spec.unreduced, frozenset({'x'}))
 
 
 if __name__ == '__main__':

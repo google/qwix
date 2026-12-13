@@ -343,6 +343,55 @@ class SqTest(parameterized.TestCase):
     sq_y = model_sq.apply({'params': sq_params}, x)
     self.assertEqual(sq_y.shape, (5, 64))
 
+  def test_dot_general_passes_options_through(self):
+    """Options unknown to Qwix, e.g. from a newer JAX, reach JAX unchanged."""
+
+    class Module(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, y, **options):
+        return jax.lax.dot_general(x, y, (((1,), (0,)), ((), ())), **options)
+
+    mod = Module()
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    y = jnp.ones((3, 4), dtype=jnp.float32)
+    # JAX itself rejects the made-up option, with or without Qwix.
+    with self.assertRaises(TypeError) as jax_error:
+      mod.apply({}, x, y, new_option='x')
+    sq_mod = qwix_model.quantize_model(mod, sq.SqInferenceProvider([]))
+    with self.assertRaises(TypeError) as sq_error:
+      sq_mod.apply({}, x, y, new_option='x')
+    self.assertEqual(str(sq_error.exception), str(jax_error.exception))
+
+  def test_quantized_dot_general_options(self):
+    class Model(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, **options):
+        w = self.param('kernel', nn.initializers.ones, (4, 8), jnp.float32)
+        return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), **options)
+
+    model = Model()
+    x = jnp.ones((2, 4), dtype=jnp.float32)
+    variables = model.init(jax.random.key(0), x)
+    rules = [sq.SqRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)]
+    cal_model = qwix_model.quantize_model(
+        model, sq.SqCalibrationProvider(rules)
+    )
+    _, new_vars = cal_model.apply(variables, x, mutable='quant_stats')
+    ptq_model = qwix_model.quantize_model(model, ptq.PtqProvider(rules))
+    abs_vars = jax.eval_shape(ptq_model.init, jax.random.key(1), x)
+    sq_params = sq.quantize_params(
+        variables['params'], abs_vars['params'], new_vars['quant_stats']
+    )
+    self.assertIsInstance(sq_params['kernel'], sq.WithSqScale)
+    sq_model = qwix_model.quantize_model(model, sq.SqInferenceProvider(rules))
+    sq_vars = {'params': sq_params}
+    # Options that Qwix does not know are ignored, like precision.
+    self.assertEqual(sq_model.apply(sq_vars, x, new_option='x').shape, (2, 8))
+    with self.assertRaisesRegex(NotImplementedError, 'reduction_order'):
+      sq_model.apply(sq_vars, x, reduction_order='linear')
+
 
 if __name__ == '__main__':
   absltest.main()

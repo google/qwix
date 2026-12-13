@@ -13,6 +13,7 @@
 # limitations under the License.
 import functools
 import os
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -162,6 +163,164 @@ class LoraTest(parameterized.TestCase):
 
     model_output = lora_linear(model_input)
     self.assertTrue(jnp.allclose(model_output, expected_model_output))
+
+  def test_lora_with_jnp_matmul_nnx(self):
+    """jnp.matmul passes reduction_order to the intercepted dot_general."""
+
+    class LinearThenMatmul(nnx.Module):
+
+      def __init__(self, rngs: nnx.Rngs):
+        self.linear = nnx.Linear(12, 10, rngs=rngs)
+        self.basis = jnp.arange(40, dtype=jnp.float32).reshape(10, 4) / 40
+
+      def __call__(self, x):
+        # Like Gemma4's audio mel projection: `x @ constant` via jnp.matmul.
+        return self.linear(x) @ self.basis
+
+    module = LinearThenMatmul(nnx.Rngs(0))
+    lora_provider = lora.LoraProvider([
+        lora.LoraRule(
+            module_path=".*",
+            rank=3,
+            alpha=0.5,
+            lora_b_initializer=nnx.initializers.ones,
+        ),
+    ])
+    model_input = jnp.ones((10, 12))
+    base_linear_output = module.linear(model_input)
+    lora_module = lora.apply_lora_to_model(module, lora_provider, model_input)
+    variables = nnx.variables(lora_module.linear, nnx.LoRAParam)
+    expected_model_output = (
+        base_linear_output
+        + model_input
+        @ variables["kernel_lora_a"].value
+        @ variables["kernel_lora_b"].value
+        * 0.5
+        / 3
+    ) @ module.basis
+    self.assertTrue(
+        jnp.allclose(lora_module(model_input), expected_model_output)
+    )
+
+  def test_lora_dot_general_passes_options_through_on_non_weight(self):
+    """Options unknown to Qwix, e.g. from a newer JAX, reach JAX unchanged."""
+
+    class Module(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, y, **options):
+        return jax.lax.dot_general(x, y, (((1,), (0,)), ((), ())), **options)
+
+    mod = Module()
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    y = jnp.ones((3, 4), dtype=jnp.float32)
+    # JAX itself rejects the made-up option, with or without Qwix.
+    with self.assertRaises(TypeError) as jax_error:
+      mod.apply({}, x, y, new_option="x")
+    lora_mod = lora.apply_lora_to_model(
+        mod, lora.LoraProvider(rank=2, alpha=1.0)
+    )
+    with self.assertRaises(TypeError) as lora_error:
+      lora_mod.apply({}, x, y, new_option="x")
+    self.assertEqual(str(lora_error.exception), str(jax_error.exception))
+
+  def test_lora_dot_general_options_on_weight(self):
+    class Module(nn.Module):
+      provider: lora.LoraProvider
+
+      @nn.compact
+      def __call__(self, x, **options):
+        w = self.param("w", nn.initializers.ones, (3, 4))
+        dnums = (((1,), (0,)), ((), ()))
+        return self.provider.dot_general(x, w, dnums, **options)
+
+    mod = Module(lora.LoraProvider(rank=2, alpha=1.0))
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    jax_dot_general = jax.lax.dot_general
+
+    def dot_general(*args, new_option=None, reduction_order=None, **kwargs):
+      del new_option, reduction_order  # The JAX under test may not have them.
+      return jax_dot_general(*args, **kwargs)
+
+    with mock.patch.object(
+        jax.lax, "dot_general", side_effect=dot_general
+    ) as mock_dot_general:
+      y, _ = mod.init_with_output(jax.random.key(0), x, new_option="x")
+      self.assertEqual(y.shape, (2, 4))
+      # Only the base contraction passes the option on to JAX: the two
+      # contractions of the LoRA delta ignore it.
+      self.assertEqual(
+          ["new_option" in c.kwargs for c in mock_dot_general.call_args_list],
+          [True, False, False],
+      )
+      with self.assertRaisesRegex(NotImplementedError, "reduction_order"):
+        mod.init(jax.random.key(0), x, reduction_order="linear")
+
+  def test_lora_einsum_options_on_weight(self):
+    class Einsum(nnx.Module):
+
+      def __init__(self):
+        self.w = nnx.Param(jnp.ones((3, 4), dtype=jnp.float32))
+
+      def __call__(self, x, **options):
+        return jnp.einsum("ab,bc->ac", x, self.w.value, **options)
+
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    lora_module = lora.apply_lora_to_model(
+        Einsum(), lora.LoraProvider(rank=2, alpha=1.0), x
+    )
+    jax_einsum = jnp.einsum
+
+    def einsum(*args, new_option=None, **kwargs):
+      del new_option  # JAX does not have it.
+      return jax_einsum(*args, **kwargs)
+
+    with mock.patch.object(jnp, "einsum", side_effect=einsum) as mock_einsum:
+      self.assertEqual(lora_module(x, new_option="x").shape, (2, 4))
+      # Both the base einsum and the einsum of the LoRA delta pass the option
+      # on to JAX.
+      self.assertEqual(
+          ["new_option" in c.kwargs for c in mock_einsum.call_args_list],
+          [True, True],
+      )
+
+  def test_lora_conv_general_dilated_options_on_weight(self):
+    class Module(nn.Module):
+      provider: lora.LoraProvider
+
+      @nn.compact
+      def __call__(self, x, **options):
+        w = self.param("w", nn.initializers.ones, (2, 3, 4))
+        return self.provider.conv_general_dilated(
+            x,
+            w,
+            (1,),
+            "SAME",
+            dimension_numbers=("NWC", "WIO", "NWC"),
+            **options,
+        )
+
+    mod = Module(lora.LoraProvider(rank=2, alpha=1.0))
+    x = jnp.ones((1, 4, 3), dtype=jnp.float32)
+    jax_conv = jax.lax.conv_general_dilated
+
+    def conv(*args, new_option=None, reduction_order=None, **kwargs):
+      del new_option, reduction_order  # JAX does not have them.
+      return jax_conv(*args, **kwargs)
+
+    with mock.patch.object(
+        jax.lax, "conv_general_dilated", side_effect=conv
+    ) as mock_conv:
+      y, _ = mod.init_with_output(jax.random.key(0), x, new_option="x")
+      self.assertEqual(y.shape, (1, 4, 4))
+      # Only the base convolution passes the option on to JAX: the convolution
+      # of the LoRA delta ignores it.
+      self.assertEqual(
+          ["new_option" in c.kwargs for c in mock_conv.call_args_list],
+          [True, False],
+      )
+      with self.assertRaisesRegex(NotImplementedError, "reduction_order"):
+        mod.init(jax.random.key(0), x, reduction_order="linear")
 
   @parameterized.parameters(0.0, 1.0)
   def test_lora_einsum_nnx(self, dropout_rate):
@@ -622,6 +781,72 @@ class LoraTest(parameterized.TestCase):
     x = jnp.ones((10, 16))
     lora_model = lora.apply_lora_to_model(model, lora_provider, x)
     self.assertIsInstance(lora_model.linear.kernel_lora_a, nnx.LoRAParam)
+
+  @parameterized.product(
+      dtypes=[
+          (jnp.bfloat16, jnp.float32),
+          (jnp.float32, jnp.bfloat16),
+      ],
+      weight_qtype=[None, "float8_e4m3fn"],
+  )
+  def test_lora_dot_general_preferred_element_type(self, dtypes, weight_qtype):
+    input_dtype, preferred_dtype = dtypes
+    rank, alpha = 3, 1.5
+
+    class Linear(nnx.Module):
+
+      def __init__(self, rngs):
+        self.kernel = nnx.Param(
+            jax.random.normal(rngs.params(), (8, 4), dtype=input_dtype)
+        )
+
+      def __call__(self, x):
+        return jax.lax.dot_general(
+            x,
+            self.kernel.value,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=preferred_dtype,
+        )
+
+    model = Linear(nnx.Rngs(0))
+    provider = lora.LoraProvider([
+        lora.LoraRule(
+            module_path=".*",
+            rank=rank,
+            alpha=alpha,
+            weight_qtype=weight_qtype,
+            lora_b_initializer=nnx.initializers.ones,
+        )
+    ])
+    x = jax.random.normal(jax.random.key(2), (2, 8), dtype=input_dtype)
+    lora_model = lora.apply_lora_to_model(model, provider, x, rngs=nnx.Rngs(1))
+    out = lora_model(x)
+    self.assertEqual(out.dtype, preferred_dtype)
+    if preferred_dtype == jnp.float32:
+      self.assertFalse(
+          jnp.array_equal(out, out.astype(jnp.bfloat16).astype(jnp.float32))
+      )
+      if weight_qtype is None:
+        base_out = jax.lax.dot_general(
+            x,
+            lora_model.kernel.value,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=preferred_dtype,
+        )
+        delta_a = jax.lax.dot_general(
+            x,
+            lora_model.kernel_lora_a.value,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=preferred_dtype,
+        )
+        delta = jax.lax.dot_general(
+            delta_a,
+            lora_model.kernel_lora_b.value,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=preferred_dtype,
+        )
+        expected = base_out + delta * (alpha / rank)
+        self.assertTrue(jnp.allclose(out, expected))
 
 
 if __name__ == "__main__":

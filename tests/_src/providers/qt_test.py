@@ -13,6 +13,9 @@
 # limitations under the License.
 
 import itertools
+import os
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 from flax import linen as nn
@@ -24,6 +27,55 @@ from qwix._src import qconfig
 from qwix._src.core import sparsity
 from qwix._src.providers import qt
 from qwix._src.utils import flax_util
+
+os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
+
+
+# The ops that QtProvider intercepts: (module of the JAX function, a call of the
+# op on an activation x and a weight w, shape of x, shape of w).
+_INTERCEPTED_OPS = {
+    "dot_general": (
+        jax.lax,
+        lambda op, x, w, **o: op(x, w, (((1,), (0,)), ((), ())), **o),
+        (2, 3),
+        (3, 4),
+    ),
+    "einsum": (
+        jnp,
+        lambda op, x, w, **o: op("ab,bc->ac", x, w, **o),
+        (2, 3),
+        (3, 4),
+    ),
+    "conv_general_dilated": (
+        jax.lax,
+        lambda op, x, w, **o: op(
+            x, w, (1,), "SAME", dimension_numbers=("NWC", "WIO", "NWC"), **o
+        ),
+        (1, 4, 3),
+        (2, 3, 4),
+    ),
+    "ragged_dot": (
+        jax.lax,
+        lambda op, x, w, **o: op(x, w, jnp.array([1, 1]), **o),
+        (2, 3),
+        (2, 3, 4),
+    ),
+}
+
+
+class _OpModule(nn.Module):
+  """Calls an intercepted op on x and a weight, with the given options."""
+
+  op: str
+  # If set, calls the op of this provider instead of the JAX function.
+  provider: qt.QtProvider | None = None
+
+  @nn.compact
+  def __call__(self, x, **options):
+    jax_module, call, _, w_shape = _INTERCEPTED_OPS[self.op]
+    w = self.param("w", nn.initializers.ones, w_shape)
+    op_owner = jax_module if self.provider is None else self.provider
+    return call(getattr(op_owner, self.op), x, w, **options)
 
 
 class QtTest(parameterized.TestCase):
@@ -171,14 +223,96 @@ class QtTest(parameterized.TestCase):
     )
     self.assertEqual(quant_stats["dot_general0_lhs"]["count"], 2)
 
-  def test_mxfp4_requires_tile_size(self):
-    """QT does not default the tile size of microscaled formats (yet)."""
-    rule = qt.QtRule(module_path=".*", weight_qtype="mxfp4")
-    linear = nnx.Linear(64, 16, rngs=nnx.Rngs(0))
-    with self.assertRaisesRegex(ValueError, "requires `tiled_axes`"):
-      qwix_model.quantize_model(
-          linear, qt.QtProvider([rule]), jnp.ones((2, 64))
+  @parameterized.named_parameters(
+      (
+          "nnx_linear_fwd_and_bwd",
+          lambda: nnx.Linear(64, 96, use_bias=False, rngs=nnx.Rngs(0)),
+          dict(
+              weight_qtype="mxfp4",
+              act_qtype=jnp.float8_e4m3fn,
+              bwd_qtype="mxfp8",
+              additional_qt_config={"dlhs_residual_qtype": "mxfp4"},
+          ),
+          [((64, 1), (2, 96)), ((64, 3), (64, 3)), ((2, 96), (64, 64))],
+      ),
+      (
+          "linen_einsum_fwd_and_bwd",
+          lambda: nn.Einsum((64, 96), "ij,jk->ik", use_bias=False),
+          dict(
+              weight_qtype="mxfp4",
+              act_qtype=jnp.float8_e4m3fn,
+              bwd_qtype="mxfp8",
+              additional_qt_config={"dlhs_residual_qtype": "mxfp4"},
+          ),
+          [((64, 1), (2, 96)), ((64, 3), (64, 3)), ((2, 96), (64, 64))],
+      ),
+      (
+          "mxfp8_act_int8_weight",
+          lambda: nnx.Linear(64, 16, use_bias=False, rngs=nnx.Rngs(0)),
+          dict(weight_qtype=jnp.int8, act_qtype="mxfp8"),
+          [((64, 2), (1, 16))],
+      ),
+      (
+          "mxfp8_16_act_mxfp4_weight",
+          lambda: nnx.Linear(64, 16, use_bias=False, rngs=nnx.Rngs(0)),
+          dict(weight_qtype="mxfp4", act_qtype="mxfp8_16"),
+          [((64, 4), (2, 16))],
+      ),
+      (
+          "explicit_tile_size",
+          lambda: nnx.Linear(64, 16, use_bias=False, rngs=nnx.Rngs(0)),
+          dict(weight_qtype="mxfp4", act_qtype=jnp.float8_e4m3fn, tile_size=32),
+          [((64, 2), (2, 16))],
+      ),
+  )
+  def test_microscaled_tile_size_per_operand(
+      self, make_model, rule_kwargs, expected_scales
+  ):
+    """Without tile_size, MX operands use their block size and others do not."""
+    rule = qt.QtRule(**rule_kwargs)
+    x = jnp.ones((64, 64))
+    dot_mod = qt.dot_general_qt.dot_general
+    with mock.patch.object(
+        dot_mod, "dot_general", wraps=dot_mod.dot_general
+    ) as mock_dot:
+      model = make_model()
+      if isinstance(model, nn.Module):
+        qt_mod = qwix_model.quantize_model(model, qt.QtProvider([rule]))
+        params = qt_mod.init(jax.random.key(0), x)["params"]
+        mock_dot.reset_mock()
+        jax.grad(lambda p, i: jnp.sum(qt_mod.apply({"params": p}, i)), (0, 1))(
+            params, x
+        )
+      else:
+        qt_mod = qwix_model.quantize_model(model, qt.QtProvider([rule]), x)
+        mock_dot.reset_mock()
+        nnx.grad(lambda m, i: jnp.sum(m(i)), argnums=(0, 1))(qt_mod, x)
+    shapes = [
+        (a.scale.shape, getattr(b, "scale", b).shape)
+        for (a, b, *_), _ in mock_dot.call_args_list[: len(expected_scales)]
+    ]
+    self.assertEqual(shapes, expected_scales)
+
+  @parameterized.named_parameters(
+      ("fwd", dict(weight_qtype="mxfp4", tile_size=128)),
+      (
+          "bwd",
+          dict(
+              weight_qtype=jnp.int8,
+              bwd_qtype="mxfp8",
+              bwd_weight_grad_tile_size=128,
+          ),
+      ),
+  )
+  def test_microscaled_invalid_tile_size(self, rule_kwargs):
+    x = jnp.ones((128, 128))
+    with self.assertRaisesRegex(ValueError, "requires a tile size of 32"):
+      qt_layer = qwix_model.quantize_model(
+          nnx.Linear(128, 32, rngs=nnx.Rngs(0)),
+          qt.QtProvider([qt.QtRule(**rule_kwargs)]),
+          x,
       )
+      nnx.grad(lambda m, i: jnp.sum(m(i)))(qt_layer, x)
 
   def test_dot_general_with_sparsity(self):
     """Tests that dot_general applies sparsity to rhs."""
@@ -217,16 +351,8 @@ class QtTest(parameterized.TestCase):
         weight_qtype="mxfp4",
         act_qtype="mxfp4",
         bwd_qtype="mxfp4",
-        tile_size=32,
-        bwd_weight_grad_tile_size=32,
         disable_channelwise_axes=False,
         act_static_scale=False,
-        additional_qt_config={
-            "dlhs_grad_qtype": "mxfp4",
-            "dlhs_tile_size": 32,
-            "drhs_grad_qtype": "mxfp4",
-            "drhs_tile_size": 32,
-        },
     )
     model_input = jnp.ones((2, 32, 64), dtype=jnp.float32)
     mha = nnx.MultiHeadAttention(
@@ -305,6 +431,373 @@ class QtTest(parameterized.TestCase):
 
     grads = train_step(qt_linear, model_input)
     self.assertIsNotNone(grads)
+
+  def test_explicit_sharding_dot_general_and_einsum(self):
+    """Tests QtProvider.dot_general and einsum with explicit out_sharding."""
+    mesh = jax.make_mesh(
+        (2,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        devices=jax.devices()[:2],
+    )
+    pspec = jax.sharding.PartitionSpec
+    rule = qt.QtRule(
+        module_path=".*",
+        weight_qtype="int8",
+        act_qtype="int8",
+        bwd_qtype="int8",
+    )
+    provider = qt.QtProvider([rule])
+
+    class DotModule(nn.Module):
+
+      @nn.compact
+      def __call__(self, l, r):
+        return jax.lax.dot_general(
+            l, r, (((1,), (0,)), ((), ())), out_sharding=pspec("x", None)
+        )
+
+    class EinsumModule(nn.Module):
+
+      @nn.compact
+      def __call__(self, l, r):
+        return jnp.einsum("ab,bc->ac", l, r, out_sharding=pspec("x", None))
+
+    qt_dot = qwix_model.quantize_model(DotModule(), provider)
+    qt_einsum = qwix_model.quantize_model(EinsumModule(), provider)
+
+    with jax.set_mesh(mesh):
+      lhs = jax.device_put(
+          jnp.ones((4, 8), dtype=jnp.float32), pspec("x", None)
+      )
+      rhs = jax.device_put(
+          jnp.ones((8, 4), dtype=jnp.float32), pspec(None, None)
+      )
+
+      def fn_dot(l, r):
+        out = qt_dot.apply({}, l, r)
+        self.assertEqual(jax.typeof(out).sharding.spec, pspec("x", None))
+        return jnp.sum(out)
+
+      dlhs, drhs = jax.grad(fn_dot, argnums=(0, 1))(lhs, rhs)
+      self.assertEqual(dlhs.sharding.spec, pspec("x", None))
+      self.assertEqual(drhs.sharding.spec, pspec(None, None))
+
+      def fn_einsum(l, r):
+        out = qt_einsum.apply({}, l, r)
+        self.assertEqual(jax.typeof(out).sharding.spec, pspec("x", None))
+        return jnp.sum(out)
+
+      dlhs_ein, drhs_ein = jax.grad(fn_einsum, argnums=(0, 1))(lhs, rhs)
+      self.assertEqual(dlhs_ein.sharding.spec, pspec("x", None))
+      self.assertEqual(drhs_ein.sharding.spec, pspec(None, None))
+
+      rhs_reduced = jax.device_put(
+          jnp.ones((8, 4), dtype=jnp.float32), pspec(None, None, reduced={"x"})
+      )
+      dlhs_red, drhs_red = jax.grad(fn_dot, argnums=(0, 1))(lhs, rhs_reduced)
+      self.assertEqual(dlhs_red.sharding.spec, pspec("x", None))
+      self.assertEqual(
+          drhs_red.sharding.spec, pspec(None, None, unreduced={"x"})
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="dot_general",
+          op="dot_general",
+          expected_kwargs=dict(
+              precision=None, preferred_element_type=None, out_sharding=None
+          ),
+      ),
+      dict(
+          testcase_name="einsum",
+          op="einsum",
+          expected_kwargs=dict(
+              precision=None,
+              preferred_element_type=None,
+              _dot_general=jax.lax.dot_general,
+              out_sharding=None,
+          ),
+      ),
+      dict(
+          testcase_name="conv_general_dilated",
+          op="conv_general_dilated",
+          expected_kwargs=dict(
+              lhs_dilation=None,
+              rhs_dilation=None,
+              dimension_numbers=("NWC", "WIO", "NWC"),
+              feature_group_count=1,
+              batch_group_count=1,
+              precision=None,
+              preferred_element_type=None,
+              out_sharding=None,
+          ),
+      ),
+      dict(
+          testcase_name="ragged_dot",
+          op="ragged_dot",
+          expected_kwargs=dict(
+              precision=None, preferred_element_type=None, group_offset=None
+          ),
+      ),
+  )
+  def test_unquantized_op_passes_options_unchanged(self, op, expected_kwargs):
+    jax_module, _, x_shape, _ = _INTERCEPTED_OPS[op]
+    x = jnp.ones(x_shape, dtype=jnp.float32)
+    mod = _OpModule(op, provider=qt.QtProvider([]))
+    with mock.patch.object(
+        jax_module, op, wraps=getattr(jax_module, op)
+    ) as jax_op:
+      # JAX versions that predate an option must not get it from Qwix.
+      mod.init(jax.random.key(0), x)
+      self.assertEqual(jax_op.call_args.kwargs, expected_kwargs)
+      # Options unknown to Qwix, e.g. from a newer JAX, reach JAX unchanged.
+      with self.assertRaises(TypeError):
+        mod.init(jax.random.key(0), x, new_option="x")
+      self.assertEqual(
+          jax_op.call_args.kwargs, expected_kwargs | dict(new_option="x")
+      )
+
+  @parameterized.parameters(*_INTERCEPTED_OPS)
+  def test_unquantized_op_rejects_unknown_option_like_jax(self, op):
+    x = jnp.ones(_INTERCEPTED_OPS[op][2], dtype=jnp.float32)
+    mod = _OpModule(op)
+    # JAX itself rejects the made-up option, with or without Qwix.
+    with self.assertRaises(TypeError) as jax_error:
+      mod.init(jax.random.key(0), x, new_option="x")
+    qt_mod = qwix_model.quantize_model(mod, qt.QtProvider([]))
+    with self.assertRaises(TypeError) as qt_error:
+      qt_mod.init(jax.random.key(0), x, new_option="x")
+    self.assertEqual(str(qt_error.exception), str(jax_error.exception))
+
+  @parameterized.parameters(*_INTERCEPTED_OPS)
+  def test_quantized_op_options(self, op):
+    x = jnp.ones(_INTERCEPTED_OPS[op][2], dtype=jnp.float32)
+    expected, _ = _OpModule(op).init_with_output(jax.random.key(0), x)
+    rule = qt.QtRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    mod = qwix_model.quantize_model(_OpModule(op), qt.QtProvider([rule]))
+    # Options that Qwix does not know are ignored, like precision.
+    y, _ = mod.init_with_output(jax.random.key(0), x, new_option="x")
+    self.assertEqual(y.shape, expected.shape)
+    with self.assertRaisesRegex(NotImplementedError, "reduction_order"):
+      mod.init(jax.random.key(0), x, reduction_order="linear")
+
+  def test_ragged_dot_out_sharding(self):
+    class Module(nn.Module):
+      provider: qt.QtProvider
+
+      @nn.compact
+      def __call__(self, x, *args, **options):
+        w = self.param("w", nn.initializers.ones, (2, 3, 4))
+        return self.provider.ragged_dot(
+            x, w, jnp.array([1, 1]), *args, **options
+        )
+
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    spec = jax.sharding.PartitionSpec("x", None)
+    jax_ragged_dot = jax.lax.ragged_dot
+
+    def ragged_dot(*args, out_sharding=None, **kwargs):
+      del out_sharding  # There is no mesh to apply it to.
+      return jax_ragged_dot(*args, **kwargs)
+
+    unquantized = Module(qt.QtProvider([]))
+    with mock.patch.object(
+        jax.lax, "ragged_dot", side_effect=ragged_dot
+    ) as jax_op:
+      # By keyword and, as JAX allows, as the 7th positional argument.
+      unquantized.init(jax.random.key(0), x, out_sharding=spec)
+      self.assertEqual(jax_op.call_args.kwargs["out_sharding"], spec)
+      unquantized.init(jax.random.key(0), x, None, None, None, spec)
+      self.assertEqual(jax_op.call_args.kwargs["out_sharding"], spec)
+
+    rule = qt.QtRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    quantized = Module(qt.QtProvider([rule]))
+    # ragged_dot_qt can't apply a sharding, so it must not be dropped silently.
+    with self.assertRaisesRegex(NotImplementedError, "out_sharding"):
+      quantized.init(jax.random.key(0), x, out_sharding=spec)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="dot", op=jnp.dot),
+      dict(testcase_name="matmul", op=jnp.matmul),
+  )
+  def test_quantized_jnp_dot_and_matmul(self, op):
+    class OpModule(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, y):
+        return op(x, y)
+
+    qt_mod = qwix_model.quantize_model(
+        OpModule(), qt.QtProvider([qt.QtRule(weight_qtype=jnp.int8)])
+    )
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    y = jnp.ones((3, 4), dtype=jnp.float32)
+    res = qt_mod.apply({}, x, y)
+    self.assertEqual(res.shape, (2, 4))
+
+  @parameterized.product(
+      op=["dot_general", "einsum"],
+      bwd_qtype=[None, jnp.int8],
+  )
+  def test_preferred_element_type_and_bwd(self, op, bwd_qtype):
+    class Mod(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        w = self.param("w", nn.initializers.normal(), (8, 4), jnp.bfloat16)
+        if op == "dot_general":
+          return jax.lax.dot_general(
+              x,
+              w,
+              (((1,), (0,)), ((), ())),
+              preferred_element_type=jnp.float32,
+          )
+        return jnp.einsum("ab,bc->ac", x, w, preferred_element_type=jnp.float32)
+
+    rule = qt.QtRule(
+        weight_qtype=jnp.float8_e4m3fn,
+        act_qtype=jnp.float8_e4m3fn,
+        bwd_qtype=bwd_qtype,
+    )
+    qt_mod = qwix_model.quantize_model(Mod(), qt.QtProvider([rule]))
+    x = jax.random.normal(jax.random.key(0), (2, 8), dtype=jnp.bfloat16)
+    variables = qt_mod.init(jax.random.key(1), x)
+    out = qt_mod.apply(variables, x)
+    self.assertEqual(out.dtype, jnp.float32)
+    self.assertFalse(
+        jnp.array_equal(out, out.astype(jnp.bfloat16).astype(jnp.float32))
+    )
+    dx, dw = jax.grad(
+        lambda x, p: qt_mod.apply({"params": p}, x).sum(), argnums=(0, 1)
+    )(x, variables["params"])
+    self.assertEqual(dx.dtype, jnp.bfloat16)
+    self.assertEqual(dw["w"].dtype, jnp.bfloat16)
+
+  @parameterized.parameters("dot_general", "einsum")
+  def test_additional_qt_config_preferred_element_type(self, op):
+    class Mod(nn.Module):
+      call_preferred_dtype: jax.typing.DTypeLike | None = None
+
+      @nn.compact
+      def __call__(self, x):
+        w = self.param("w", nn.initializers.normal(), (8, 4), jnp.bfloat16)
+        if op == "dot_general":
+          return jax.lax.dot_general(
+              x,
+              w,
+              (((1,), (0,)), ((), ())),
+              preferred_element_type=self.call_preferred_dtype,
+          )
+        return jnp.einsum(
+            "ab,bc->ac",
+            x,
+            w,
+            preferred_element_type=self.call_preferred_dtype,
+        )
+
+    rule = qt.QtRule(
+        weight_qtype=jnp.float8_e4m3fn,
+        act_qtype=jnp.float8_e4m3fn,
+        additional_qt_config={"preferred_element_type": jnp.float32},
+    )
+    x = jax.random.normal(jax.random.key(0), (2, 8), dtype=jnp.bfloat16)
+
+    qt_mod = qwix_model.quantize_model(Mod(), qt.QtProvider([rule]))
+    variables = qt_mod.init(jax.random.key(1), x)
+    out = qt_mod.apply(variables, x)
+    self.assertEqual(out.dtype, jnp.float32)
+    self.assertFalse(
+        jnp.array_equal(out, out.astype(jnp.bfloat16).astype(jnp.float32))
+    )
+
+    qt_override = qwix_model.quantize_model(
+        Mod(call_preferred_dtype=jnp.bfloat16), qt.QtProvider([rule])
+    )
+    out_override = qt_override.apply(variables, x)
+    self.assertEqual(out_override.dtype, jnp.bfloat16)
+
+  @parameterized.product(
+      feature_group_count=[2, 4],
+      bwd_qtype=[None, jnp.int8],
+  )
+  def test_grouped_conv_qt_bwd_linen_and_nnx(
+      self, feature_group_count, bwd_qtype
+  ):
+    rule = qt.QtRule(
+        module_path=".*",
+        weight_qtype=jnp.int8,
+        act_qtype=jnp.int8,
+        bwd_qtype=bwd_qtype,
+    )
+    x = jax.random.normal(jax.random.key(0), (2, 8, 8, 4), dtype=jnp.float32)
+
+    linen_conv = nn.Conv(
+        features=8,
+        kernel_size=(3, 3),
+        feature_group_count=feature_group_count,
+        use_bias=False,
+    )
+    variables = linen_conv.init(jax.random.key(1), x)
+    qt_linen_conv = qwix_model.quantize_model(linen_conv, qt.QtProvider([rule]))
+    fp_dx, fp_dp = jax.grad(
+        lambda inp, p: linen_conv.apply({"params": p}, inp).sum(),
+        argnums=(0, 1),
+    )(x, variables["params"])
+    qt_dx, qt_dp = jax.grad(
+        lambda inp, p: qt_linen_conv.apply({"params": p}, inp).sum(),
+        argnums=(0, 1),
+    )(x, variables["params"])
+    self.assertEqual(qt_dx.shape, fp_dx.shape)
+    self.assertEqual(qt_dp["kernel"].shape, fp_dp["kernel"].shape)
+    self.assertLess(jnp.abs(fp_dx - qt_dx).mean() / jnp.abs(fp_dx).mean(), 0.05)
+    self.assertLess(
+        jnp.abs(fp_dp["kernel"] - qt_dp["kernel"]).mean()
+        / jnp.abs(fp_dp["kernel"]).mean(),
+        0.05,
+    )
+
+    nnx_conv = nnx.Conv(
+        in_features=4,
+        out_features=8,
+        kernel_size=(3, 3),
+        feature_group_count=feature_group_count,
+        use_bias=False,
+        rngs=nnx.Rngs(1),
+    )
+    qt_nnx_conv = qwix_model.quantize_model(nnx_conv, qt.QtProvider([rule]), x)
+    fp_nnx_grads = nnx.grad(lambda m, inp: m(inp).sum(), argnums=(0, 1))(
+        nnx_conv, x
+    )
+    qt_nnx_grads = nnx.grad(lambda m, inp: m(inp).sum(), argnums=(0, 1))(
+        qt_nnx_conv, x
+    )
+    self.assertEqual(qt_nnx_grads[1].shape, fp_nnx_grads[1].shape)
+    self.assertEqual(
+        qt_nnx_grads[0].kernel[...].shape, fp_nnx_grads[0].kernel[...].shape
+    )
+    self.assertLess(
+        jnp.abs(fp_nnx_grads[1] - qt_nnx_grads[1]).mean()
+        / jnp.abs(fp_nnx_grads[1]).mean(),
+        0.05,
+    )
+    self.assertLess(
+        jnp.abs(
+            fp_nnx_grads[0].kernel[...] - qt_nnx_grads[0].kernel[...]
+        ).mean()
+        / jnp.abs(fp_nnx_grads[0].kernel[...]).mean(),
+        0.05,
+    )
+
+  def test_weight_sparsity_not_implemented(self):
+    rule = qconfig.QuantizationRule(
+        weight_qtype=jnp.float8_e4m3fn,
+        weight_sparsity="1:4",
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, "QtProvider does not support weight_sparsity"
+    ):
+      qt.QtProvider([rule])
 
 
 if __name__ == "__main__":

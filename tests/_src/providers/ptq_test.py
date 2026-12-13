@@ -33,7 +33,142 @@ from qwix._src.utils import flax_util
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
 
 
+# The ops that PtqProvider intercepts: (module of the JAX function, a call of
+# the op on an activation x and a weight w, shape of x, shape of w).
+_INTERCEPTED_OPS = {
+    "dot_general": (
+        jax.lax,
+        lambda op, x, w, **o: op(x, w, (((1,), (0,)), ((), ())), **o),
+        (2, 3),
+        (3, 4),
+    ),
+    "einsum": (
+        jnp,
+        lambda op, x, w, **o: op("ab,bc->ac", x, w, **o),
+        (2, 3),
+        (3, 4),
+    ),
+    "conv_general_dilated": (
+        jax.lax,
+        lambda op, x, w, **o: op(
+            x, w, (1,), "SAME", dimension_numbers=("NWC", "WIO", "NWC"), **o
+        ),
+        (1, 4, 3),
+        (2, 3, 4),
+    ),
+    "dot": (jnp, lambda op, x, w, **o: op(x, w, **o), (2, 3), (3, 4)),
+}
+
+
+class _OpModule(nn.Module):
+  """Calls an intercepted op on x and a weight, with the given options."""
+
+  op: str
+  # If set, calls the op of this provider instead of the JAX function.
+  provider: ptq.PtqProvider | None = None
+
+  @nn.compact
+  def __call__(self, x, **options):
+    jax_module, call, _, w_shape = _INTERCEPTED_OPS[self.op]
+    w = self.param("w", nn.initializers.ones, w_shape)
+    op_owner = jax_module if self.provider is None else self.provider
+    return call(getattr(op_owner, self.op), x, w, **options)
+
+
 class PtqTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="dot_general",
+          op="dot_general",
+          jax_module=jax.lax,
+          jax_fn="dot_general",
+          expected_kwargs=dict(
+              precision=None, preferred_element_type=None, out_sharding=None
+          ),
+      ),
+      dict(
+          testcase_name="einsum",
+          op="einsum",
+          jax_module=jnp,
+          jax_fn="einsum",
+          expected_kwargs=dict(
+              precision=None,
+              preferred_element_type=None,
+              _dot_general=jax.lax.dot_general,
+              out_sharding=None,
+          ),
+      ),
+      dict(
+          testcase_name="conv_general_dilated",
+          op="conv_general_dilated",
+          jax_module=jax.lax,
+          jax_fn="conv_general_dilated",
+          expected_kwargs=dict(
+              lhs_dilation=None,
+              rhs_dilation=None,
+              dimension_numbers=("NWC", "WIO", "NWC"),
+              feature_group_count=1,
+              batch_group_count=1,
+              precision=None,
+              preferred_element_type=None,
+              out_sharding=None,
+          ),
+      ),
+      # The jnp.dot override calls dot_general, which then calls JAX.
+      dict(
+          testcase_name="dot",
+          op="dot",
+          jax_module=jax.lax,
+          jax_fn="dot_general",
+          expected_kwargs=dict(
+              precision=None, preferred_element_type=None, out_sharding=None
+          ),
+      ),
+  )
+  def test_unquantized_op_passes_options_unchanged(
+      self, op, jax_module, jax_fn, expected_kwargs
+  ):
+    x = jnp.ones(_INTERCEPTED_OPS[op][2], dtype=jnp.float32)
+    mod = _OpModule(op, provider=ptq.PtqProvider([]))
+    with mock.patch.object(
+        jax_module, jax_fn, wraps=getattr(jax_module, jax_fn)
+    ) as jax_op:
+      # JAX versions that predate an option must not get it from Qwix.
+      mod.init(jax.random.key(0), x)
+      self.assertEqual(jax_op.call_args.kwargs, expected_kwargs)
+      # Options unknown to Qwix, e.g. from a newer JAX, reach JAX unchanged.
+      with self.assertRaises(TypeError):
+        mod.init(jax.random.key(0), x, new_option="x")
+      self.assertEqual(
+          jax_op.call_args.kwargs, expected_kwargs | dict(new_option="x")
+      )
+
+  # Not "dot": Qwix passes the options of jnp.dot to jax.lax.dot_general, whose
+  # error names a different function. The test above covers it instead.
+  @parameterized.parameters("dot_general", "einsum", "conv_general_dilated")
+  def test_unquantized_op_rejects_unknown_option_like_jax(self, op):
+    x = jnp.ones(_INTERCEPTED_OPS[op][2], dtype=jnp.float32)
+    mod = _OpModule(op)
+    # JAX itself rejects the made-up option, with or without Qwix.
+    with self.assertRaises(TypeError) as jax_error:
+      mod.init(jax.random.key(0), x, new_option="x")
+    ptq_mod = qwix_model.quantize_model(mod, ptq.PtqProvider([]))
+    with self.assertRaises(TypeError) as ptq_error:
+      ptq_mod.init(jax.random.key(0), x, new_option="x")
+    self.assertEqual(str(ptq_error.exception), str(jax_error.exception))
+
+  @parameterized.parameters(*_INTERCEPTED_OPS)
+  def test_quantized_op_options(self, op):
+    x = jnp.ones(_INTERCEPTED_OPS[op][2], dtype=jnp.float32)
+    expected, _ = _OpModule(op).init_with_output(jax.random.key(0), x)
+    rule = qconfig.QuantizationRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    mod = qwix_model.quantize_model(_OpModule(op), ptq.PtqProvider([rule]))
+    # Options that Qwix does not know are ignored, like precision.
+    y, _ = mod.init_with_output(jax.random.key(0), x, new_option="x")
+    self.assertEqual(y.shape, expected.shape)
+    with self.assertRaisesRegex(NotImplementedError, "reduction_order"):
+      mod.init(jax.random.key(0), x, reduction_order="linear")
 
   def test_nn_ptq(self):
     dense = nn.Dense(
@@ -835,6 +970,38 @@ class PtqTest(parameterized.TestCase):
     out = ptq_layer(x)
     self.assertEqual(out.shape, (2, 16))
     self.assertEqual(ptq_layer.w.array.scale.shape, (4, 8))
+
+  @parameterized.parameters("dot_general", "einsum")
+  def test_preferred_element_type(self, op):
+    class Mod(nnx.Module):
+
+      def __init__(self):
+        self.w = nnx.Param(
+            jax.random.normal(jax.random.key(1), (8, 4), dtype=jnp.bfloat16)
+        )
+
+      def __call__(self, x):
+        if op == "dot_general":
+          return jax.lax.dot_general(
+              x,
+              self.w,
+              (((1,), (0,)), ((), ())),
+              preferred_element_type=jnp.float32,
+          )
+        return jnp.einsum(
+            "ab,bc->ac", x, self.w, preferred_element_type=jnp.float32
+        )
+
+    rule = qconfig.QuantizationRule(
+        weight_qtype=jnp.float8_e4m3fn, act_qtype=jnp.float8_e4m3fn
+    )
+    x = jax.random.normal(jax.random.key(0), (2, 8), dtype=jnp.bfloat16)
+    ptq_mod = qwix_model.quantize_model(Mod(), ptq.PtqProvider([rule]), x)
+    out = ptq_mod(x)
+    self.assertEqual(out.dtype, jnp.float32)
+    self.assertFalse(
+        jnp.array_equal(out, out.astype(jnp.bfloat16).astype(jnp.float32))
+    )
 
 
 if __name__ == "__main__":
