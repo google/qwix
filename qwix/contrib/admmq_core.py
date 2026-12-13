@@ -800,7 +800,7 @@ def quantize_weight(
       GPTQ's value and the reference code's. More damping
       solves a different problem than the true H, and it costs accuracy: on
       synthetic layers with 512 to 11008 columns, 0.02 raised the loss by 8%
-      to 168% and 0.05 by up to 5x (T2 measurements, float32 path).
+      to 168% and 0.05 by up to 5x (measured on the float32 path).
     mse: run the clip-ratio search for the initial scales (and, with
       ``refresh_accept='appendix_b'``, for the refreshed ones).
     stagnation_window: number of checks used to detect stalled progress.
@@ -820,7 +820,7 @@ def quantize_weight(
     float32_eig_floor: on the float32 path, eigenvalues are clamped from below
       at this fraction of the largest eigenvalue (default 1e-6, about 10x
       float32's rounding level for eigh). A floor of 1e-4 made the loss up to
-      60x worse on layers where one eigenvalue dominates (T2 measurements);
+      60x worse on layers where one eigenvalue dominates;
       see FLOAT32_EIG_FLOOR.
     pairswap_percdamp: damping of the raw H inside PairSwap, as a fraction
       of its mean diagonal (default 1e-4, as in the reference code).
