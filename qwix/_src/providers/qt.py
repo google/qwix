@@ -24,6 +24,7 @@ from qwix._src import qconfig
 from qwix._src.core import conv_general_qt
 from qwix._src.core import dot_general_qt
 from qwix._src.core import ragged_dot_qt
+from qwix._src.core import sparsity
 from qwix._src.core import stochastic_rounding
 from qwix._src.utils import flax_util
 
@@ -64,13 +65,92 @@ class QtRule(qconfig.QuantizationRule):
   additional_qt_config: Mapping[str, Any] | None = None
 
 
+_DEFAULT_QT_RULE = QtRule()
+_SPARSITY_ONLY_ALLOWED_FIELDS = frozenset({
+    'module_path',
+    'op_names',
+    'weight_qtype',
+    'weight_sparsity',
+    'weight_sparsity_prune',
+    'act_static_scale',  # Already validated in super()._init_rule.
+})
+
+
+def _mask_weight_operands(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    dimension_numbers: jax.lax.DotDimensionNumbers,
+    weight_sparsity: str,
+) -> tuple[jax.Array, jax.Array]:
+  """Masks whichever dot operand is a parameter along its contracting axis."""
+  lhs_is_weight = flax_util.find_param(lhs) is not None
+  rhs_is_weight = flax_util.find_param(rhs) is not None
+  if not lhs_is_weight and not rhs_is_weight:
+    return lhs, rhs
+  if lhs_is_weight and rhs_is_weight:
+    raise ValueError('lhs and rhs cannot both be weights.')
+  (lhs_ca, rhs_ca), _ = dimension_numbers
+  if lhs_is_weight:
+    lhs = sparsity.mask_along_contracting_axis(lhs, weight_sparsity, lhs_ca)
+  else:
+    rhs = sparsity.mask_along_contracting_axis(rhs, weight_sparsity, rhs_ca)
+  return lhs, rhs
+
+
 class QtProvider(qconfig.QuantizationProvider):
   """Quantization provider for Quantized Training (QT)."""
 
+  _supports_weight_sparsity = True
+
   def _init_rule(self, rule: qconfig.QuantizationRule) -> QtRule:
+    orig_act_calibration_method = rule.act_calibration_method
     rule = super()._init_rule(rule)
     if not isinstance(rule, QtRule):
       rule = QtRule(**dataclasses.asdict(rule))
+    if rule.weight_sparsity is not None:
+      if type(self) is not QtProvider:  # pylint: disable=unidiomatic-typecheck
+        raise NotImplementedError(
+            f'{type(self).__name__} does not support weight_sparsity.'
+        )
+      if rule.weight_sparsity_prune:
+        raise NotImplementedError(
+            'QtProvider does not support weight_sparsity_prune.'
+        )
+      if rule.weight_qtype is None:
+        unsupported = []
+        for f in dataclasses.fields(QtRule):
+          if f.name in _SPARSITY_ONLY_ALLOWED_FIELDS:
+            continue
+          val = (
+              orig_act_calibration_method
+              if f.name == 'act_calibration_method'
+              else getattr(rule, f.name)
+          )
+          default = getattr(_DEFAULT_QT_RULE, f.name)
+          if (
+              isinstance(default, tuple)
+              and isinstance(val, Sequence)
+              and not isinstance(val, (str, bytes))
+          ):
+            val = tuple(val)
+          if isinstance(val, Mapping) and not val and default is None:
+            continue
+          if val != default:
+            unsupported.append(f.name)
+        if unsupported:
+          raise NotImplementedError(
+              'weight_sparsity with weight_qtype=None does not support'
+              f' quantization options: {", ".join(unsupported)}.'
+          )
+      if (
+          rule.additional_qt_config
+          and rule.additional_qt_config.get('sparsity_rule') is not None
+      ):
+        raise ValueError(
+            'Cannot set both weight_sparsity and'
+            " additional_qt_config['sparsity_rule']."
+        )
+      sparsity.parse_structured_sparsity(rule.weight_sparsity)
     return rule
 
   def dot_general(
@@ -87,6 +167,10 @@ class QtProvider(qconfig.QuantizationProvider):
     """QT dot_general."""
     rule, op_id = self._get_current_rule_and_op_id('dot_general')
     if rule is None or rule.weight_qtype is None:
+      if rule is not None and rule.weight_sparsity is not None:
+        lhs, rhs = _mask_weight_operands(
+            lhs, rhs, dimension_numbers, rule.weight_sparsity
+        )
       return jax.lax.dot_general(
           lhs,
           rhs,
@@ -119,7 +203,9 @@ class QtProvider(qconfig.QuantizationProvider):
   ) -> jax.Array:
     """QT einsum."""
     rule, op_id = self._get_current_rule_and_op_id('einsum')
-    if rule is None or rule.weight_qtype is None:
+    if rule is None or (
+        rule.weight_qtype is None and rule.weight_sparsity is None
+    ):
       return jnp.einsum(
           einsum_str,
           *operands,
@@ -129,7 +215,8 @@ class QtProvider(qconfig.QuantizationProvider):
           out_sharding=out_sharding,
           **kwargs,
       )
-    qconfig.check_unsupported_options('Quantized einsum', kwargs)
+    if rule.weight_qtype is not None:
+      qconfig.check_unsupported_options('Quantized einsum', kwargs)
     if len(operands) != 2:
       # TODO(jiwonshin): Support N-ary einsum if there is a need in the future.
       raise ValueError(
@@ -137,6 +224,40 @@ class QtProvider(qconfig.QuantizationProvider):
           f' {len(operands)} operands. Qwix currently supports only binary'
           ' einsum operations (2 operands).'
       )
+    if rule.weight_qtype is None:
+      weight_sparsity = rule.weight_sparsity
+      assert weight_sparsity is not None
+
+      def sparse_dot_general(
+          lhs,
+          rhs,
+          dimension_numbers,
+          precision,
+          preferred_element_type=None,
+          **dg_kwargs,
+      ):
+        lhs, rhs = _mask_weight_operands(
+            lhs, rhs, dimension_numbers, weight_sparsity
+        )
+        return _dot_general(
+            lhs,
+            rhs,
+            dimension_numbers,
+            precision,
+            preferred_element_type=preferred_element_type,
+            **dg_kwargs,
+        )
+
+      with jax.disable_jit():
+        return jnp.einsum(
+            einsum_str,
+            *operands,
+            precision=precision,
+            preferred_element_type=preferred_element_type,
+            _dot_general=sparse_dot_general,
+            out_sharding=out_sharding,
+            **kwargs,
+        )
 
     def custom_dot_general(
         lhs,
@@ -199,6 +320,10 @@ class QtProvider(qconfig.QuantizationProvider):
   ) -> jax.Array:
     """QT conv_general_dilated."""
     rule, op_id = self._get_current_rule_and_op_id('conv_general_dilated')
+    if rule is not None and rule.weight_sparsity is not None:
+      raise NotImplementedError(
+          'conv_general_dilated does not support weight_sparsity.'
+      )
     if rule is None or rule.weight_qtype is None:
       return jax.lax.conv_general_dilated(
           lhs,
@@ -254,6 +379,8 @@ class QtProvider(qconfig.QuantizationProvider):
   ) -> jax.Array:
     """QT ragged_dot."""
     rule, _ = self._get_current_rule_and_op_id('ragged_dot')
+    if rule is not None and rule.weight_sparsity is not None:
+      raise NotImplementedError('ragged_dot does not support weight_sparsity.')
     if rule is None or rule.weight_qtype is None:
       # Pass out_sharding only if set, so JAX versions without it still work.
       if out_sharding is not None:
@@ -421,6 +548,9 @@ class QtProvider(qconfig.QuantizationProvider):
     fwd_quantized = rule.weight_qtype is not None or rule.act_qtype is not None
     bwd_quantized = rule.bwd_qtype is not None
 
+    lhs_sparsity = rule.weight_sparsity if lhs_is_weight else None
+    rhs_sparsity = rule.weight_sparsity if rhs_is_weight else None
+
     qt_config = dot_general_qt.DotGeneralQtConfig(
         # fwd configs.
         lhs_qtype=lhs_qtype,  # pyrefly: ignore[bad-argument-type]
@@ -432,6 +562,8 @@ class QtProvider(qconfig.QuantizationProvider):
         rhs_collect_quant_stat=rhs_collect_quant_stat,
         lhs_disable_channelwise_axes=rule.disable_channelwise_axes,
         rhs_disable_channelwise_axes=rule.disable_channelwise_axes,
+        lhs_sparsity=lhs_sparsity,
+        rhs_sparsity=rhs_sparsity,
         # dlhs configs.
         dlhs_grad_qtype=rule.bwd_qtype,
         dlhs_grad_calibration_method=rule.bwd_calibration_method,
