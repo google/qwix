@@ -478,6 +478,10 @@ class SparseArrayTest(parameterized.TestCase):
         dst.w.values.scale.get_raw_value(),
         jnp.full((1, 16), 3.0, dtype=jnp.bfloat16),
     )
+    self._assert_equal(
+        qarray.dequantize(dst.w),
+        jnp.zeros((64, 16), dtype=jnp.bfloat16),
+    )
 
   @parameterized.named_parameters(
       dict(testcase_name='idx_dtype', idx_dtype=jnp.uint8, regex='dtype uint2'),
