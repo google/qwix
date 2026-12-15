@@ -21,11 +21,13 @@ from qwix._src.core import dot_general_qt
 from qwix._src.core import einsum
 from qwix._src.core import qarray
 
-jax.config.update('jax_threefry_partitionable', False)
-
 
 class TwoDimScalesTest(parameterized.TestCase):
   """Tests for two dimensional scales."""
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(jax.threefry_partitionable(False))
 
   def test_quantize_2d_scales(self):
     """Tests quantization with 2d scales."""
