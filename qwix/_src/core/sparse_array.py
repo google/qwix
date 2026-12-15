@@ -14,6 +14,7 @@
 """N:M structured sparse array utilities."""
 
 import dataclasses
+import functools
 
 from flax import nnx
 import flax.struct
@@ -357,3 +358,136 @@ def decompress(
       jnp.zeros_like(values_bcast),
   )
   return jnp.moveaxis(out.reshape(*leading, num_groups * m), -1, axis)
+
+
+def unwrap_variables(array: SparseArray) -> SparseArray:
+  """Unwraps any `nnx.Variable` leaves inside `array`."""
+  return jax.tree.map(
+      lambda x: x.get_raw_value() if isinstance(x, nnx.Variable) else x,
+      array,
+      is_leaf=lambda x: isinstance(x, nnx.Variable),
+  )
+
+
+def decompress_sparse_array(array: SparseArray) -> qarray.MaybeQArray:
+  """Validates `array` and decompresses its values leaf."""
+  array = unwrap_variables(array)
+  validate_sparse_array(array)
+  values = array.values
+  dense = decompress(
+      values.qvalue if isinstance(values, qarray.QArray) else values,
+      array.indices,
+      n=array.sparsity.n,
+      m=array.sparsity.m,
+      axis=array.axis,
+  )
+  return (
+      dataclasses.replace(values, qvalue=dense)
+      if isinstance(values, qarray.QArray)
+      else dense
+  )
+
+
+def _verify_sparsity_mask_callback(
+    is_valid: jax.Array | bool,
+    *,
+    shape: tuple[int, ...],
+    axis: int,
+    n: int,
+    m: int,
+    name: str | None = None,
+) -> None:
+  if not bool(is_valid):
+    target = f"Weight '{name}'" if name else 'Weight'
+    raise ValueError(
+        f'{target} (shape={shape}, axis={axis}) does not satisfy {n}:{m}'
+        ' structured sparsity. Set weight_sparsity_prune=True to prune, or use'
+        ' jax.eval_shape/nnx.eval_shape with qwix.quantize_params to load'
+        ' pre-pruned weights.'
+    )
+
+
+def quantize(
+    value: jax.Array,
+    how: qarray.HowToQuantize,
+    *,
+    name: str | None = None,
+) -> SparseArray:
+  """Quantizes and 1:M-compresses `value` according to `how`."""
+  sp = how.sparsity
+  if sp is None or sp.dimension is None:
+    raise ValueError(
+        'sparse_array.quantize requires how.sparsity with resolved dimension.'
+    )
+  axis = _validate_sparsity_args(value.shape, n=sp.n, m=sp.m, axis=sp.dimension)
+  if any(ax % value.ndim == axis for ax in how.channelwise_axes):
+    raise ValueError(
+        f'Sparse axis {axis} cannot be in channelwise_axes'
+        f' ({tuple(how.channelwise_axes)}).'
+    )
+  if how.tiled_axes:
+    raise NotImplementedError(
+        'Subchannel/microscaled quantization'
+        f' (tiled_axes={dict(how.tiled_axes)}) is not supported with'
+        ' weight_sparsity.'
+    )
+  if not numerics.can_dequant_on_output(how.qtype):
+    raise NotImplementedError(
+        f'Non-uniform qtype {how.qtype} is not supported with weight_sparsity.'
+    )
+  # Each shard needs whole 1:M groups so compressed (K/m) leaves stay evenly
+  # sharded and valid for per-shard sparse kernels. Checked where sharding is
+  # visible (`value.sharding` on concrete arrays, `jax.typeof` on Explicit
+  # meshes; Auto-mesh tracers under `jit` carry no sharding yet).
+  sh = getattr(value, 'sharding', None) or jax.typeof(value).sharding
+  shard_shape = sh.shard_shape(value.shape)
+  if shard_shape[axis] != value.shape[axis] and shard_shape[axis] % sp.m != 0:
+    raise ValueError(
+        f'Shard size {shard_shape[axis]} along sparse axis {axis} of shape'
+        f' {value.shape} is not divisible by m={sp.m}.'
+    )
+
+  mask = sparsity_lib.get_sparsity_mask(
+      value,
+      n_sparsity=sp.n,
+      m_sparsity=sp.m,
+      axis=axis,
+      stride=sp.stride,
+  )
+  masked = jnp.where(mask, value, jnp.zeros_like(value))
+  if not how.sparsity_prune:
+    spec = jax.typeof(value).sharding.spec
+    if spec.reduced:
+      unred = spec.update(reduced=frozenset())
+      is_valid = jnp.array_equal(
+          jax.sharding.reshard(masked, unred),
+          jax.sharding.reshard(value, unred),
+      )
+    else:
+      is_valid = jnp.array_equal(masked, value)
+    verify_fn = functools.partial(
+        _verify_sparsity_mask_callback,
+        shape=value.shape,
+        axis=axis,
+        n=sp.n,
+        m=sp.m,
+        name=name,
+    )
+    if isinstance(is_valid, jax.core.Tracer):
+      jax.debug.callback(verify_fn, is_valid, ordered=False)
+    else:
+      verify_fn(is_valid)
+
+  dense_how = dataclasses.replace(how, sparsity=None, sparsity_prune=False)
+  q = qarray.quantize(masked, dense_how)
+  if q.zero_point is not None:
+    raise NotImplementedError(
+        'Asymmetric quantization (zero_point) is not supported with'
+        ' weight_sparsity.'
+    )
+  qvalue_comp, indices = compress(q.qvalue, mask, n=sp.n, m=sp.m, axis=axis)
+  return SparseArray(
+      values=dataclasses.replace(q, qvalue=qvalue_comp),
+      indices=indices,
+      sparsity=sp,
+  )
