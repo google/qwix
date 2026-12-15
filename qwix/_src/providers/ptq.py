@@ -19,7 +19,9 @@ import flax
 from flax import nnx
 import jax
 from qwix._src import averaging
+from qwix._src import qconfig
 from qwix._src.core import qarray
+from qwix._src.core import sparsity
 from qwix._src.providers import boxed_param
 from qwix._src.utils import flax_util
 
@@ -48,6 +50,34 @@ class PtqProvider(boxed_param.BoxedParamProvider):
     and will actually quantize them correctly. This can be an alternative to
     `quantize_params` if partial param quantization is not needed.
   """
+
+  _supports_weight_sparsity = True
+
+  def _init_rule(
+      self, rule: qconfig.QuantizationRule
+  ) -> qconfig.QuantizationRule:
+    rule = super()._init_rule(rule)
+    if rule.weight_sparsity is not None:
+      if type(self) is not PtqProvider:  # pylint: disable=unidiomatic-typecheck
+        raise NotImplementedError(
+            f'{type(self).__name__} does not support weight_sparsity.'
+        )
+      if self._qarray_module is not qarray:
+        raise NotImplementedError(
+            'PtqProvider with custom _qarray_module does not support'
+            ' weight_sparsity.'
+        )
+      if rule.weight_qtype is None:
+        raise NotImplementedError(
+            'PtqProvider requires weight_qtype when weight_sparsity is set.'
+        )
+      sp = sparsity.parse_structured_sparsity(rule.weight_sparsity)
+      if sp.n != 1:
+        raise NotImplementedError(
+            'Only n == 1 is supported for PTQ weight_sparsity; got'
+            f' {rule.weight_sparsity!r}.'
+        )
+    return rule
 
 
 def quantize_params(
@@ -100,7 +130,12 @@ def quantize_params(
       # module reshapes before compute. Abstract param has the compute shape.
       param = param.reshape(abs_param.shape)
       param = abs_param.replace(  # pyrefly: ignore[missing-attribute]
-          array=_qarray_module.quantize(param, abs_param.how)
+          array=boxed_param.quantize_weight(
+              param,
+              abs_param.how,
+              name='/'.join(map(str, path)),
+              _qarray_module=_qarray_module,
+          )
       )
     quantized_params[path] = param
 
