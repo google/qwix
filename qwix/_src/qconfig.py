@@ -97,6 +97,9 @@ class QuantizationRule:
 
   # If set, apply N:M structured sparsity to weights along their contracting
   # axis, in format of <n>:<m>, e.g. "1:4" keeps one of every four weights.
+  # On TPU, each shard of the compressed uint2 index buffer (sparse axis
+  # divided by m) needs physical second-minor dim >= 16 (XLA may reorder
+  # narrow dims); exclude smaller layers with a higher-precedence rule.
   weight_sparsity: str | None = None
 
   # If True, prune weights using `get_sparsity_mask` before compressing in PTQ;

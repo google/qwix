@@ -478,6 +478,10 @@ class SparseArrayTest(parameterized.TestCase):
         dst.w.values.scale.get_raw_value(),
         jnp.full((1, 16), 3.0, dtype=jnp.bfloat16),
     )
+    self._assert_equal(
+        qarray.dequantize(dst.w),
+        jnp.zeros((64, 16), dtype=jnp.bfloat16),
+    )
 
   @parameterized.named_parameters(
       dict(testcase_name='idx_dtype', idx_dtype=jnp.uint8, regex='dtype uint2'),
@@ -541,6 +545,73 @@ class SparseArrayTest(parameterized.TestCase):
 
     with self.assertRaisesRegex(ValueError, regex):
       jax.eval_shape(build_and_validate)
+
+  def test_quantize_verify_and_prune(self):
+    w = jax.random.normal(
+        jax.random.key(7), (64, 16), dtype=jnp.bfloat16
+    ) + jnp.bfloat16(2.0)
+    mask = sparsity.get_sparsity_mask(w, n_sparsity=1, m_sparsity=4, axis=0)
+    w_pruned = jnp.where(mask, w, jnp.zeros_like(w))
+
+    for bad_how in (
+        qarray.HowToQuantize(qtype=jnp.float8_e4m3fn),
+        qarray.HowToQuantize(
+            qtype=jnp.float8_e4m3fn,
+            sparsity=sparsity.StructuredSparsity(1, 4),
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, 'resolved dimension'):
+        sparse_array.quantize(w, bad_how)
+
+    for bad_channelwise in ((0,), (-2,)):
+      with self.assertRaisesRegex(ValueError, 'channelwise_axes'):
+        sparse_array.quantize(
+            w,
+            qarray.HowToQuantize(
+                qtype=jnp.float8_e4m3fn,
+                channelwise_axes=bad_channelwise,
+                sparsity=sparsity.StructuredSparsity(1, 4, dimension=0),
+                sparsity_prune=True,
+            ),
+        )
+
+    how_verify = qarray.HowToQuantize(
+        qtype=jnp.float8_e4m3fn,
+        channelwise_axes=(1,),
+        sparsity=sparsity.StructuredSparsity(1, 4, dimension=0),
+    )
+    how_prune = qarray.HowToQuantize(
+        qtype=jnp.float8_e4m3fn,
+        channelwise_axes=(1,),
+        sparsity=sparsity.StructuredSparsity(1, 4, dimension=0),
+        sparsity_prune=True,
+    )
+    how_dense = qarray.HowToQuantize(
+        qtype=jnp.float8_e4m3fn, channelwise_axes=(1,)
+    )
+
+    sa_verify = sparse_array.quantize(w_pruned, how_verify)
+    sa_prune = sparse_array.quantize(w, how_prune)
+    expected = qarray.dequantize(qarray.quantize(w_pruned, how_dense))
+    self.assertEqual(sa_verify.axis, -2)
+    self._assert_equal(qarray.dequantize(sa_verify), expected)
+    self._assert_equal(qarray.dequantize(sa_prune), expected)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r'Weight \(shape=\(64, 16\), axis=0\) does not satisfy 1:4.*eval_shape'
+        r'.*quantize_params',
+    ):
+      sparse_array.quantize(w, how_verify)
+    with self.assertRaisesRegex(
+        jax.errors.JaxRuntimeError,
+        r"Weight 'layer/kernel' \(shape=\(64, 16\), axis=0\) does not satisfy"
+        r' 1:4.*eval_shape.*quantize_params',
+    ):
+      jax.jit(
+          lambda x: sparse_array.quantize(x, how_verify, name='layer/kernel')
+      )(w)
+      jax.effects_barrier()
 
 
 if __name__ == '__main__':
