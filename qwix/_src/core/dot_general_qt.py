@@ -86,6 +86,11 @@ class DotGeneralQtConfig:
   drhs_residual_calibration_method: str = 'absmax'
   drhs_residual_disable_channelwise_axes: bool = False
 
+  # N:M structured sparsity spec (e.g. '1:4') applied along the contracting
+  # axis of lhs/rhs before calibration and quantization in `dot_general_qt`.
+  lhs_sparsity: str | None = None
+  rhs_sparsity: str | None = None
+
   # DEPRECATED: Legacy QT sparsity rule.
   # Legacy sparsity paths are scheduled for removal. Do not add new callers
   # or dependencies.
@@ -94,6 +99,18 @@ class DotGeneralQtConfig:
   out_sharding: (
       jax.sharding.NamedSharding | jax.sharding.PartitionSpec | None
   ) = None
+
+  def __post_init__(self):
+    if self.lhs_sparsity is not None:
+      sparsity.parse_structured_sparsity(self.lhs_sparsity)
+    if self.rhs_sparsity is not None:
+      sparsity.parse_structured_sparsity(self.rhs_sparsity)
+    if self.sparsity_rule is not None and (
+        self.lhs_sparsity is not None or self.rhs_sparsity is not None
+    ):
+      raise ValueError(
+          'Cannot set both legacy sparsity_rule and lhs_sparsity/rhs_sparsity.'
+      )
 
   def tree_flatten(self):
     children = (
@@ -402,9 +419,14 @@ def dot_general_qt_fwd(
     The output and the opaque residuals for `dot_general_qt_bwd`.
 
   Raises:
-    ValueError: If a `QArray` operand has a calibration, or `config` requires
-      its unquantized value.
+    ValueError: If `config` sets `lhs_sparsity` or `rhs_sparsity`, a `QArray`
+      operand has a calibration, or `config` requires its unquantized value.
   """
+  if config.lhs_sparsity is not None or config.rhs_sparsity is not None:
+    raise ValueError(
+        'dot_general_qt_fwd does not apply lhs_sparsity/rhs_sparsity; call'
+        ' dot_general_qt instead.'
+    )
   _check_caller_quantized('lhs', lhs, lhs_calibration, config)
   _check_caller_quantized('rhs', rhs, rhs_calibration, config)
   lhs_in, rhs_in = lhs, rhs
@@ -730,6 +752,13 @@ def dot_general_qt(
     )
   if out_sharding is not None:
     config = dataclasses.replace(config, out_sharding=out_sharding)
+  (lhs_ca, rhs_ca), _ = dimension_numbers
+  if config.lhs_sparsity is not None:
+    lhs = sparsity.mask_along_contracting_axis(lhs, config.lhs_sparsity, lhs_ca)
+  if config.rhs_sparsity is not None:
+    rhs = sparsity.mask_along_contracting_axis(rhs, config.rhs_sparsity, rhs_ca)
+  if config.lhs_sparsity is not None or config.rhs_sparsity is not None:
+    config = dataclasses.replace(config, lhs_sparsity=None, rhs_sparsity=None)
   calibrate = functools.partial(
       calibrate_operand,
       dimension_numbers=dimension_numbers,

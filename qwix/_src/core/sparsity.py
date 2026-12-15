@@ -14,6 +14,7 @@
 
 """Basic functionalities for introducing sparsity in neural networks."""
 
+from collections.abc import Sequence
 import dataclasses
 import re
 from typing import Optional
@@ -326,6 +327,83 @@ def get_sparsity_mask(
     return expanded_mask
   else:
     return result_mask
+
+
+def mask_along_contracting_axis(
+    operand: jax.Array,
+    spec: str,
+    contracting_dims: Sequence[int],
+) -> jax.Array:
+  """Masks `operand` with N:M sparsity along its innermost contracting axis.
+
+  Resolves the sparse axis as `max(dim % operand.ndim for dim in
+  contracting_dims)`, computes a magnitude-based mask under
+  `jax.lax.stop_gradient`, and zeroes pruned entries with `jnp.where` so
+  gradients on pruned entries are zero while dense master weights stay intact.
+
+  Args:
+    operand: Dense weight array of rank >= 2 with non-empty dimensions.
+    spec: Structured sparsity spec string such as `'1:4'` or `'2:4'`.
+    contracting_dims: Non-empty sequence of contracting axis indices for
+      `operand`.
+
+  Returns:
+    Masked array with the same shape and dtype as `operand`.
+
+  Raises:
+    ValueError: If `spec` is invalid, `operand` has rank < 2 or a zero-size
+      dimension, `contracting_dims` is empty or contains an out-of-range axis,
+      or the resolved axis (or its explicit-mesh shard) is not divisible by
+      `m * stride`.
+  """
+  sp = parse_structured_sparsity(spec)
+  ndim = operand.ndim
+  if ndim < 2 or not contracting_dims:
+    raise ValueError(
+        'Structured sparsity requires rank >= 2 and at least one'
+        f' contracting axis; got {ndim=}, {contracting_dims=}.'
+    )
+  if 0 in operand.shape:
+    raise ValueError(
+        'Expected non-empty dimensions for N:M sparsity; got'
+        f' shape={operand.shape}.'
+    )
+  for dim in contracting_dims:
+    if not -ndim <= dim < ndim:
+      raise ValueError(
+          f'Contracting axis {dim} is out of range for rank {ndim}.'
+      )
+  axis = max(dim % ndim for dim in contracting_dims)
+  group_span = sp.m * sp.stride
+  zeros_out_sharding = None
+  if isinstance(operand, jax.Array):
+    sharding = jax.typeof(operand).sharding
+    if (
+        isinstance(sharding, jax.sharding.NamedSharding)
+        and jax.sharding.AxisType.Explicit in sharding.mesh.axis_types
+    ):
+      zeros_out_sharding = sharding
+      if operand.shape[axis] % group_span == 0:
+        shard_shape = sharding.shard_shape(operand.shape)
+        if (
+            shard_shape[axis] != operand.shape[axis]
+            and shard_shape[axis] % group_span != 0
+        ):
+          raise ValueError(
+              f'Shard size {shard_shape[axis]} along sparse axis {axis} of'
+              f' shape {operand.shape} is not divisible by'
+              f' M*stride={group_span}.'
+          )
+  mask = get_sparsity_mask(
+      jax.lax.stop_gradient(operand),
+      sp.n,
+      sp.m,
+      axis=axis,
+      stride=sp.stride,
+  )
+  return jnp.where(
+      mask, operand, jnp.zeros_like(operand, out_sharding=zeros_out_sharding)
+  )
 
 
 def get_sparsity_mask_unstructured(
