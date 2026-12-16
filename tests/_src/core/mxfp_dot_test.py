@@ -530,6 +530,7 @@ class Mxfp4WeightDotTest(parameterized.TestCase):
     w = w.replace(scale=w.scale.at[:, 0].set(2.0**-120))
     with jax.debug_nans(True):
       res = mxfp_dot.mxfp_dot_general(act, w, (((1,), (0,)), ((), ())))
+    self.assertIsNotNone(res)
     self.assertTrue(jnp.isfinite(res).all())
 
   def test_fallback(self):
