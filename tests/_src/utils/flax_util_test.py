@@ -108,6 +108,61 @@ class FlaxUtilTest(parameterized.TestCase):
     )
     self.assertEqual(variables["test_var"].type, flax_util.QuantStat)
 
+  def test_get_or_create_variable_sharded(self):
+    mesh = jax.make_mesh(
+        (1,), ("x",), axis_types=(jax.sharding.AxisType.Explicit,)
+    )
+    sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    init_fn = lambda: jnp.zeros((4, 5), jnp.float32)
+
+    class LinenFoo(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        stat = flax_util.get_or_create_variable("quant_stats", "stat", init_fn)
+        return x + stat.value
+
+    class NnxFoo(nnx.Module):
+
+      def __call__(self, x):
+        stat = flax_util.get_or_create_variable("quant_stats", "stat", init_fn)
+        return x + stat.value
+
+    with jax.set_mesh(mesh):
+      x = jax.device_put(jnp.ones((4, 5), jnp.float32), sharding)
+
+      linen_foo = LinenFoo()
+      variables = jax.device_put(linen_foo.init(jax.random.key(0), x), sharding)
+      jax.jit(linen_foo.apply)(variables, x)
+
+      nnx_foo = NnxFoo()
+      nnx_foo(x)
+      nnx_foo.stat.value = jax.device_put(nnx_foo.stat.value, sharding)
+      nnx.jit(nnx_foo)(x)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="shape_mismatch",
+          value_fn=lambda: jnp.zeros((4, 5), jnp.float32),
+          init_fn=lambda: jnp.zeros((4, 6), jnp.float32),
+      ),
+      dict(
+          testcase_name="dtype_mismatch",
+          value_fn=lambda: jnp.zeros((4, 5), jnp.float32),
+          init_fn=lambda: jnp.zeros((4, 5), jnp.bfloat16),
+      ),
+      dict(
+          testcase_name="structure_mismatch",
+          value_fn=lambda: {"a": jnp.zeros((4, 5), jnp.float32)},
+          init_fn=lambda: {"b": jnp.zeros((4, 5), jnp.float32)},
+      ),
+  )
+  def test_check_shape_mismatch(self, value_fn, init_fn):
+    with self.assertRaises(ValueError):
+      flax_util._check_shape(value_fn(), init_fn)
+
   def test_create_param_nnx(self):
     class Foo(nnx.Module):
 

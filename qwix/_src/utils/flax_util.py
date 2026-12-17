@@ -440,9 +440,15 @@ def _check_shape(value: Any, init_fn: Callable[[], Any]):
   Raises:
     ValueError: If the shape of the value does not match the shape of init_fn().
   """
-  # Value may be a FrozenDict.
-  abs_value = jax.eval_shape(lambda: flax.core.unfreeze(value))
-  abs_init_value = jax.eval_shape(lambda: unbox(init_fn()))
+  # Value may be a FrozenDict. Normalize ShapeDtypeStruct leaves to shape and
+  # dtype only so metadata differences (e.g. sharding) do not cause mismatches.
+  to_shape_dtype = lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype)
+  abs_value = jax.tree.map(
+      to_shape_dtype, jax.eval_shape(lambda: flax.core.unfreeze(value))
+  )
+  abs_init_value = jax.tree.map(
+      to_shape_dtype, jax.eval_shape(lambda: unbox(init_fn()))
+  )
   if abs_value != abs_init_value:
     raise ValueError(f'{abs_value} != {abs_init_value}')
 
