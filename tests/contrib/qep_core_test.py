@@ -53,6 +53,25 @@ class QepCoreTest(parameterized.TestCase):
     expected_h = gptq_core.compute_hessian(x)
     self.assertTrue(jnp.allclose(stats['hessian'], expected_h, atol=1e-5))
 
+  def test_compute_qep_stats_bfloat16_inputs(self):
+    """bfloat16 inputs give float32 statistics close to the float32 ones."""
+    x_float = jax.random.normal(jax.random.key(0), (32, 100))
+    # Errors large enough that a bfloat16 X_float - X_q is often inexact.
+    x_q = x_float + jax.random.normal(jax.random.key(1), (32, 100))
+    stats = qep_core.compute_qep_stats(
+        x_q.astype(jnp.bfloat16), x_float.astype(jnp.bfloat16)
+    )
+    ref = qep_core.compute_qep_stats(
+        x_q.astype(jnp.bfloat16).astype(jnp.float32),
+        x_float.astype(jnp.bfloat16).astype(jnp.float32),
+    )
+    for name in ('hessian', 'hessian_delta'):
+      self.assertEqual(stats[name].dtype, jnp.float32)
+      rel_err = jnp.linalg.norm(stats[name] - ref[name]) / jnp.linalg.norm(
+          ref[name]
+      )
+      self.assertLess(float(rel_err), 1e-5)
+
   def test_weight_correct_identity_with_zero_delta(self):
     """Tests that weight_correct with zero H_delta produces no correction."""
     w = jax.random.normal(jax.random.key(0), (64, 32))
