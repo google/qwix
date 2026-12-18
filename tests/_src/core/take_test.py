@@ -622,6 +622,89 @@ class TakeTest(parameterized.TestCase):
               functools.partial(take.take, axis=0, mode=mode), qtable, ids
           )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='axis0_gather_and_oob_fill',
+          # 3 * (1 + 2**-8) = 3.01171875 -> 3.015625 in bf16 (vs. 3.0 if the
+          # scale were rounded to bf16 before multiplying).
+          qvalue=[[3, -3], [6, 8]],
+          scale=[[1.0 + 2**-8], [0.5]],
+          scale_dtype=jnp.float32,
+          dequant_dtype=jnp.bfloat16,
+          ids=[0, 1, 2],
+          axis=0,
+          expected=[[3.015625, -3.015625], [3.0, 4.0], [-1.5, -1.5]],
+      ),
+      dict(
+          testcase_name='axis_none_flattenable',
+          qvalue=[[3, -3], [6, 8]],
+          scale=[[1.0 + 2**-8], [0.5]],
+          scale_dtype=jnp.float32,
+          dequant_dtype=jnp.bfloat16,
+          ids=[0, 1, 2],
+          axis=None,
+          expected=[3.015625, -3.015625, 3.0],
+      ),
+      dict(
+          testcase_name='axis_none_unflattenable_fallback',
+          qvalue=[[3, -4], [6, 8]],
+          scale=[[1.0 + 2**-8, 0.5]],
+          scale_dtype=jnp.float32,
+          dequant_dtype=jnp.bfloat16,
+          ids=[0, 1, 2],
+          axis=None,
+          expected=[3.015625, -2.0, 6.03125],
+      ),
+      dict(
+          testcase_name='scale_narrower_than_dequant_dtype',
+          # 3 * (1 + 2**-7) = 3.0234375 in f32 (vs. 3.03125 if multiplied in
+          # bf16).
+          qvalue=[[3, -3], [2, 4]],
+          scale=[[1.0 + 2**-7], [0.5]],
+          scale_dtype=jnp.bfloat16,
+          dequant_dtype=jnp.float32,
+          ids=[0, 1],
+          axis=0,
+          expected=[[3.0234375, -3.0234375], [1.0, 2.0]],
+      ),
+      dict(
+          testcase_name='empty_indices_axis0',
+          qvalue=[[2, -4], [6, 8]],
+          scale=[[1.0], [0.5]],
+          scale_dtype=jnp.float32,
+          dequant_dtype=jnp.bfloat16,
+          ids=[],
+          axis=0,
+          expected=np.zeros((0, 2), dtype=np.float32),
+      ),
+      dict(
+          testcase_name='empty_table_axis_none',
+          qvalue=np.zeros((0, 2), dtype=np.int8),
+          scale=np.ones((0, 1), dtype=np.float32),
+          scale_dtype=jnp.float32,
+          dequant_dtype=jnp.bfloat16,
+          ids=[],
+          axis=None,
+          expected=np.zeros((0,), dtype=np.float32),
+      ),
+  )
+  def test_take_pinned_dequant_dtype(
+      self, qvalue, scale, scale_dtype, dequant_dtype, ids, axis, expected
+  ):
+    qa = qarray.QArray(
+        jnp.array(qvalue, dtype=jnp.int8),
+        jnp.array(scale, dtype=scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=dequant_dtype,
+    )
+    ids_arr = jnp.array(ids, dtype=jnp.int32)
+    take_fn = jax.jit(functools.partial(take.take, axis=axis, fill_value=-1.5))
+    out = take_fn(qa, ids_arr)
+    expected_arr = jnp.array(expected, dtype=dequant_dtype)
+    self.assertEqual(out.dtype, dequant_dtype)
+    self.assertEqual(out.shape, expected_arr.shape)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(expected_arr))
+
 
 if __name__ == '__main__':
   absltest.main()

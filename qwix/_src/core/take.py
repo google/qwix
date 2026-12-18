@@ -13,6 +13,7 @@
 # limitations under the License.
 """Quantized jax.numpy.take with QArray support."""
 
+import dataclasses
 import math
 import operator
 from typing import TypeAlias
@@ -284,11 +285,11 @@ def take(
         'out_sharding is not supported for QArray inputs to take.'
     )
 
-  qa = qarray.QArray(
-      jnp.asarray(a.qvalue),
-      jnp.asarray(a.scale),
-      None if a.zero_point is None else jnp.asarray(a.zero_point),
-      a.qtype,
+  qa = dataclasses.replace(
+      a,
+      qvalue=jnp.asarray(a.qvalue),
+      scale=jnp.asarray(a.scale),
+      zero_point=None if a.zero_point is None else jnp.asarray(a.zero_point),
   )
   qarray.validate_qarray(qa)
 
@@ -298,7 +299,7 @@ def take(
       if flat_size == 0:
         if indices_arr.size != 0:
           raise IndexError('Cannot do a non-empty take() from an empty axis.')
-        return jnp.zeros(indices_arr.shape, dtype=qa.scale.dtype)
+        return jnp.zeros(indices_arr.shape, dtype=qa.dtype)
       try:
         qa = qarray.reshape(qa, (flat_size,))
       except ValueError:
@@ -321,7 +322,7 @@ def take(
 
   out_shape = qa.shape[:axis_idx] + indices_arr.shape + qa.shape[axis_idx + 1 :]
   if 0 in out_shape:
-    return jnp.zeros(out_shape, dtype=qa.scale.dtype)
+    return jnp.zeros(out_shape, dtype=qa.dtype)
 
   in_bounds, oob = _prepare_indices(indices_arr, axis_size, mode)
   # Clamping OOB indices in fill/clip modes can map distinct inputs onto the
@@ -354,5 +355,7 @@ def take(
         unique_indices=safe_unique_indices,
         indices_are_sorted=indices_are_sorted,
     )
-  rows = qarray.dequantize(qarray.QArray(qvalue, scale, zero_point, qa.qtype))
+  rows = qarray.dequantize(
+      dataclasses.replace(qa, qvalue=qvalue, scale=scale, zero_point=zero_point)
+  )
   return _apply_fill_value(rows, oob, axis_idx, qa.ndim, fill_value)

@@ -760,6 +760,60 @@ class EmbeddingTableTest(parameterized.TestCase):
       expected_slice_sizes.append((1,))
     self.assertEqual(gather_slice_sizes, expected_slice_sizes)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='per_row_f32_scale_bf16_dequant',
+          # 3 * (1 + 2**-8) = 3.01171875 -> 3.015625 in bf16 (vs. 3.0 if the
+          # scale were rounded to bf16 before multiplying).
+          scale=[[1.0 + 2**-8], [0.5]],
+          scale_dtype=jnp.float32,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[3.015625, -3.015625], [1.0, 2.5]],
+      ),
+      dict(
+          testcase_name='per_tensor_f32_scale_bf16_dequant',
+          scale=[[1.0 + 2**-8]],
+          scale_dtype=jnp.float32,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[3.015625, -3.015625], [2.0, 5.03125]],
+      ),
+      dict(
+          testcase_name='per_row_bf16_scale_f32_dequant',
+          # 3 * (1 + 2**-7) = 3.0234375 in f32 (vs. 3.03125 if multiplied in
+          # bf16).
+          scale=[[1.0 + 2**-7], [0.5]],
+          scale_dtype=jnp.bfloat16,
+          dequant_dtype=jnp.float32,
+          expected=[[3.0234375, -3.0234375], [1.0, 2.5]],
+      ),
+  )
+  def test_pinned_dequant_dtype_dequantize_and_sparsecore_take(
+      self, scale, scale_dtype, dequant_dtype, expected
+  ):
+    qtable = qarray.QArray(
+        jnp.array([[3, -3], [2, 5]], dtype=jnp.int8),
+        jnp.array(scale, dtype=scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=dequant_dtype,
+    )
+
+    dq = embedding_table.dequantize_table(qtable, chunk_bytes=1)
+    self.assertEqual(dq.dtype, np.float32)
+    np.testing.assert_array_equal(dq, np.array(expected, dtype=np.float32))
+
+    ids = jnp.array([0, 1], dtype=jnp.int32)
+    sc_out = jax.jit(embedding_table.sparsecore_take)(qtable, ids)
+    self.assertEqual(sc_out.dtype, dequant_dtype)
+    np.testing.assert_array_equal(
+        np.asarray(sc_out), np.asarray(jnp.array(expected, dtype=dequant_dtype))
+    )
+
+    empty_out = embedding_table.sparsecore_take(
+        qtable, jnp.zeros((0,), dtype=jnp.int32)
+    )
+    self.assertEqual(empty_out.shape, (0, 2))
+    self.assertEqual(empty_out.dtype, dequant_dtype)
+
 
 if __name__ == '__main__':
   absltest.main()

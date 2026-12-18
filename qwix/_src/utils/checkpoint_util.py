@@ -345,6 +345,7 @@ def _process_quantized_param(
       qvalue=qvalue,
       scale=scale,
       zero_point=zero_point,
+      dequant_dtype=_get_template_field(template_param, 'dequant_dtype'),
   )
   qarray.validate_qarray(qarray_leaf)
   return qarray_leaf
@@ -565,6 +566,7 @@ def _requantize_quantized_param(
       qvalue=requantized.qvalue,
       scale=scale,
       zero_point=zero_point,
+      dequant_dtype=_get_template_field(template_param, 'dequant_dtype'),
   )
   qarray.validate_qarray(qarray_leaf)
   return qarray_leaf
