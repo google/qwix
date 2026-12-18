@@ -28,6 +28,8 @@ from qwix._src.core import conv_general
 from qwix._src.core import dot
 from qwix._src.core import dot_general
 from qwix._src.core import einsum
+from qwix._src.core import einsum_info
+from qwix._src.core import mxfp_dot
 from qwix._src.core import numerics
 from qwix._src.core import qarray
 from qwix._src.utils import flax_util
@@ -150,7 +152,20 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
           calibration_method=rule.weight_calibration_method,
       )
       rhs = create_quantized_param(  # pyrefly: ignore[bad-assignment]
-          weight_name, rhs, rhs_how, _qarray_module=self._qarray_module
+          weight_name,
+          rhs,
+          rhs_how,
+          _qarray_module=self._qarray_module,
+          preshift_mxfp4=(
+              out_sharding is None
+              and mxfp_dot.should_preshift_mxfp4(
+                  rule.weight_qtype,
+                  rule.act_qtype,
+                  rule.tile_size,
+                  dimension_numbers,
+                  len(lhs.shape),
+              )
+          ),
       ).array
     elif rule.act_qtype is not None:  # act
       rhs_how = get_how_to_quantize(
@@ -226,8 +241,21 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
           qtype=rule.weight_qtype,
           calibration_method=rule.weight_calibration_method,
       )
+      dnums = einsum_info.EinsumInfo.parse(
+          einsum_str, ndims=(len(lhs.shape), len(rhs.shape))
+      ).dimension_numbers
       rhs = create_quantized_param(
-          weight_name, rhs, rhs_how, _qarray_module=self._qarray_module
+          weight_name,
+          rhs,
+          rhs_how,
+          _qarray_module=self._qarray_module,
+          preshift_mxfp4=mxfp_dot.should_preshift_mxfp4(
+              rule.weight_qtype,
+              rule.act_qtype,
+              rule.tile_size,
+              dnums,
+              len(lhs.shape),
+          ),
       ).array
     elif rule.act_qtype is not None:  # act
       rhs_how = get_how_to_quantize(
@@ -489,6 +517,7 @@ def create_quantized_param(
     how: qarray.HowToQuantize,
     *,
     _qarray_module=qarray,
+    preshift_mxfp4: bool = False,
 ) -> WithAux[qarray.QArray]:
   """Creates the quantized param and replaces the original param in the module.
 
@@ -497,11 +526,15 @@ def create_quantized_param(
     value: The unquantized jax.Array.
     how: How to quantize the param.
     _qarray_module: The qarray module to use. Useful for extending.
+    preshift_mxfp4: Whether to preshift eligible MXFP4 weights.
 
   Returns:
     An unboxed WithAux.
   """
-  unboxed = WithAux(_qarray_module.quantize(value, how), how)
+  qa = _qarray_module.quantize(value, how)
+  if preshift_mxfp4 and _qarray_module is qarray:
+    qa = mxfp_dot.preshift_mxfp4_weight(qa)
+  unboxed = WithAux(qa, how)
 
   # The following code is about replacing the saved param with WithAux, with
   # correct metadata.

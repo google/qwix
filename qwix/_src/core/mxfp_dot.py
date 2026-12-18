@@ -14,8 +14,11 @@
 """Block-scaled dot_general dispatch for eligible hardware devices."""
 
 from collections.abc import Sequence
+import dataclasses
 import math
 from typing import Any, TypeGuard
+from flax import nnx
+import flax.struct
 import jax
 from jax import numpy as jnp
 from qwix._src.core import qarray
@@ -115,6 +118,94 @@ def mxfp_dot_general(
   return _unflatten_from_3d(out_3d, lhs, rhs, dimension_numbers)
 
 
+_FP8_ACT_DTYPES = (jnp.float8_e4m3fn, jnp.float8_e5m2)
+_FP8_ACT_QTYPES = (*_FP8_ACT_DTYPES, "float8_e4m3fn", "float8_e5m2")
+
+
+@flax.struct.dataclass
+class PreshiftedQArray(qarray.QArray):
+  """MXFP4 QArray with shifted ratios (effective scale = scale * col_scale)."""
+
+  col_scale: jax.Array | None = None
+
+  def astype(self, dtype: jax.typing.DTypeLike) -> "PreshiftedQArray":
+    if self.dequant_dtype is not None:
+      return dataclasses.replace(self, dequant_dtype=dtype)
+    return dataclasses.replace(
+        self,
+        scale=self.scale.astype(dtype),
+        col_scale=(
+            None if self.col_scale is None else self.col_scale.astype(dtype)
+        ),
+    )
+
+
+nnx.register_data_type(PreshiftedQArray)
+
+
+def _shift_block_scales(w_scale: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """Shifts each column's max scale to _E5M2_HEADROOM so w * ratio fits e5m2."""
+  s_max = jnp.max(w_scale, axis=0, keepdims=True)
+  s_max = jnp.where(s_max == 0, jnp.bfloat16(1.0), s_max)
+  # Divide first so _E5M2_HEADROOM / s_max cannot overflow for tiny scales.
+  return (w_scale / s_max) * _E5M2_HEADROOM, s_max.astype(
+      jnp.float32
+  ) / _E5M2_HEADROOM
+
+
+def should_preshift_mxfp4(
+    weight_qtype: Any,
+    act_qtype: Any,
+    tile_size: Any,
+    dimension_numbers: jax.lax.DotDimensionNumbers,
+    lhs_ndim: int,
+) -> bool:
+  """Returns True when a PTQ weight routes through _mxfp4_weight_dot_general."""
+  (lhs_ca, rhs_ca), (lhs_ba, rhs_ba) = dimension_numbers
+  return (
+      weight_qtype == "mxfp4"
+      and act_qtype in _FP8_ACT_QTYPES
+      and tile_size is None
+      and not lhs_ba
+      and not rhs_ba
+      and tuple(rhs_ca) == (0,)
+      and tuple(lhs_ca) == (lhs_ndim - 1,)
+  )
+
+
+def preshift_mxfp4_weight(w: qarray.QArray) -> qarray.QArray:
+  """Precomputes shifted block ratios and column output scales along axis 0."""
+  if (
+      w.qtype != "mxfp4"
+      or w.zero_point is not None
+      or isinstance(w, PreshiftedQArray)
+      or list(qarray.get_tiled_axes(w)) != [0]
+      or w.scale.shape[0] * _MXFP4_BLOCK_SIZE != w.shape[0]
+  ):
+    return w
+  ratio, out_scale = _shift_block_scales(w.scale.astype(jnp.bfloat16))
+  return PreshiftedQArray(
+      qvalue=w.qvalue,
+      scale=ratio.astype(w.scale.dtype),
+      zero_point=w.zero_point,
+      qtype=w.qtype,
+      col_scale=out_scale.astype(w.scale.dtype),
+      dequant_dtype=w.dequant_dtype,
+  )
+
+
+def unshift_mxfp4_weight(w: qarray.MaybeQArray) -> qarray.MaybeQArray:
+  """Restores block scales on a PreshiftedQArray for fallback dot paths."""
+  if not isinstance(w, PreshiftedQArray) or w.col_scale is None:
+    return w
+  scale = (
+      w.scale.astype(jnp.float32) * w.col_scale.astype(jnp.float32)
+  ).astype(w.scale.dtype)
+  return qarray.QArray(
+      w.qvalue, scale, w.zero_point, w.qtype, dequant_dtype=w.dequant_dtype
+  )
+
+
 def _mxfp4_weight_dot_general(
     lhs: qarray.MaybeQArray,
     rhs: qarray.MaybeQArray,
@@ -129,7 +220,7 @@ def _mxfp4_weight_dot_general(
   act, w = (rhs, lhs) if swapped else (lhs, rhs)
   if (
       w.qtype != "mxfp4"
-      or act.qvalue.dtype not in (jnp.float8_e4m3fn, jnp.float8_e5m2)
+      or act.qvalue.dtype not in _FP8_ACT_DTYPES
       or act.zero_point is not None
       or w.zero_point is not None
       or 0 in (*act.shape, *w.shape)
@@ -150,48 +241,63 @@ def _mxfp4_weight_dot_general(
 
   qarray.validate_qarray(act)
   qarray.validate_qarray(w)
+  col_scale = w.col_scale if isinstance(w, PreshiftedQArray) else None
   if (
       qarray.get_tiled_axes(act)
       or act.scale.shape[-c:] != (1,) * c
       or qarray.get_tiled_axes(w).keys() - {c - 1}
       or w.scale.shape[c - 1] * _MXFP4_BLOCK_SIZE != w.shape[c - 1]
+      or (
+          col_scale is not None
+          and (col_scale.ndim != w.ndim or col_scale.shape[:c] != (1,) * c)
+      )
   ):
     return None
 
   act_free, w_free = act.shape[:-c], w.shape[c:]
-  m, k, n = math.prod(act_free), math.prod(w.shape[:c]), math.prod(w_free)
-  _, out_dtype = qarray.get_accumulator_and_result_type(
+  m, k = math.prod(act_free), math.prod(w.shape[:c])
+  acc_dtype, out_dtype = qarray.get_accumulator_and_result_type(
       lhs, rhs, preferred_element_type=preferred_element_type
   )
-  act_scale = jnp.broadcast_to(act.scale, (*act_free, *(1,) * c)).reshape(m, 1)
+  act_scale = jnp.broadcast_to(act.scale, (*act_free, *(1,) * c)).reshape(
+      m, *((1,) * len(w_free))
+  )
+  # Preserve trailing free axes (e.g. [K, H, D]) to avoid layout copies and
+  # keep outputs aligned with downstream per-head norms.
   w_scale = (
       jnp.broadcast_to(
           w.scale, (*w.shape[: c - 1], w.scale.shape[c - 1], *w_free)
       )
-      .reshape(k // _MXFP4_BLOCK_SIZE, n)
+      .reshape(k // _MXFP4_BLOCK_SIZE, *w_free)
       .astype(jnp.bfloat16)
   )
-  # Keep 2D operands behind a barrier so XLA does not hoist weight re-encoding,
-  # fuse activation quantization into the dot, or relayout 3D weights.
+  # Keep operands behind a barrier so XLA does not hoist weight re-encoding or
+  # fuse activation quantization alongside the FP4-to-E5M2 dequant.
   act_q, w_q, w_scale = jax.lax.optimization_barrier(
-      (act.qvalue.reshape(m, k), w.qvalue.reshape(k, n), w_scale)
+      (act.qvalue.reshape(m, k), w.qvalue.reshape(k, *w_free), w_scale)
   )
-  # Shift each column's max scale to _E5M2_HEADROOM so w * ratio fits in e5m2
-  # without rounding (dividing by a power of two only changes the exponent).
-  s_max = jnp.max(w_scale, axis=0)
-  s_max = jnp.where(s_max == 0, 1.0, s_max)
-  # Divide first: w_scale / s_max <= 1, while _E5M2_HEADROOM / s_max overflows
-  # to inf for a tiny s_max. Both are exact for the power-of-two mxfp4 scales.
-  ratio = (w_scale / s_max) * _E5M2_HEADROOM
+  if col_scale is not None:
+    ratio = w_scale
+    out_scale = jnp.broadcast_to(col_scale, (*(1,) * c, *w_free)).reshape(
+        1, *w_free
+    )
+  else:
+    ratio, out_scale = _shift_block_scales(w_scale)
   w_q = w_q.astype(jnp.bfloat16).reshape(
-      k // _MXFP4_BLOCK_SIZE, _MXFP4_BLOCK_SIZE, n
+      k // _MXFP4_BLOCK_SIZE, _MXFP4_BLOCK_SIZE, *w_free
   )
-  w_e5m2 = (w_q * ratio[:, None, :]).reshape(k, n).astype(jnp.float8_e5m2)
-  out = jnp.dot(act_q, w_e5m2, preferred_element_type=jnp.float32)
-  out = out * (s_max.astype(jnp.float32) / _E5M2_HEADROOM) * act_scale
-  out = out.astype(out_dtype)
+  w_e5m2 = (
+      (w_q * ratio[:, None, ...]).reshape(k, *w_free).astype(jnp.float8_e5m2)
+  )
+  out = jax.lax.dot_general(
+      act_q,
+      w_e5m2,
+      (((1,), (0,)), ((), ())),
+      preferred_element_type=acc_dtype,
+  )
+  out = out * out_scale.astype(out_dtype) * act_scale.astype(out_dtype)
   if swapped:  # dot_general puts the lhs free axes first.
-    return out.T.reshape(*w_free, *act_free)
+    return jnp.moveaxis(out, 0, -1).reshape(*w_free, *act_free)
   return out.reshape(*act_free, *w_free)
 
 

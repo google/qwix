@@ -758,6 +758,8 @@ def dot_general(
     if mxfp_result is not None:
       return mxfp_result
 
+  lhs = mxfp_dot.unshift_mxfp4_weight(lhs)
+  rhs = mxfp_dot.unshift_mxfp4_weight(rhs)
   impl = _choose_dot_general_impl(lhs, rhs, dimension_numbers)
   return impl(
       lhs,

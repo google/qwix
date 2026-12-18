@@ -486,10 +486,11 @@ class Mxfp4WeightDotTest(parameterized.TestCase):
         dimension_numbers=dnums,
         preferred_element_type=jnp.float32,
     )
+    free_dims = "x".join(str(d) for d in w_shape[len(w_ca) :])
     self.assertRegex(
         jax.jit(fn).lower(lhs, rhs).as_text(),
-        r"stablehlo\.optimization_barrier.*tensor<256x128xf4E2M1FN>,"
-        r" tensor<8x128xbf16>",
+        rf"stablehlo\.optimization_barrier.*tensor<256x{free_dims}xf4E2M1FN>,"
+        rf" tensor<8x{free_dims}xbf16>",
     )
     res = fn(lhs, rhs)
     self.assertIsNotNone(res)
@@ -521,6 +522,77 @@ class Mxfp4WeightDotTest(parameterized.TestCase):
     self.assertEqual(res.dtype, jnp.bfloat16)
     self.assertTrue(jnp.isfinite(res).all())
     np.testing.assert_array_equal(res[:, 0], 0)
+    hlo = (
+        jax.jit(
+            lambda a, b: mxfp_dot.mxfp_dot_general(
+                a, b, (((1,), (0,)), ((), ()))
+            )
+        )
+        .lower(act, w)
+        .as_text()
+    )
+    self.assertRegex(hlo, r"stablehlo\.dot_general.*-> tensor<8x128xbf16>")
+
+  @parameterized.parameters(jnp.bfloat16, jnp.float32)
+  def test_preshift_mxfp4_weight_matches_dynamic(self, dtype):
+    act, w = self._make_operands((8, 256), (256, 4, 32))
+    act, w = act.astype(dtype), w.astype(dtype)
+    dnums = (((1,), (0,)), ((), ()))
+    w_pre = mxfp_dot.preshift_mxfp4_weight(w)
+    self.assertIsInstance(w_pre, mxfp_dot.PreshiftedQArray)
+    self.assertEqual(w_pre.scale.dtype, dtype)
+    assert isinstance(w_pre, mxfp_dot.PreshiftedQArray)
+    np.testing.assert_array_equal(
+        qarray.dequantize(w_pre) * w_pre.col_scale, qarray.dequantize(w)
+    )
+    fn = lambda a, b: mxfp_dot.mxfp_dot_general(a, b, dnums)
+    res_pre, res_dyn = fn(act, w_pre), fn(act, w)
+    self.assertEqual(res_pre.dtype, dtype)
+    np.testing.assert_array_equal(res_pre, res_dyn)
+    # Fallback paths (unquantized activation or out_sharding) unshift col_scale.
+    act_f = qarray.dequantize(act)
+    np.testing.assert_array_equal(
+        dot_general.dot_general(act_f, w_pre, dnums),
+        dot_general.dot_general(act_f, w, dnums),
+    )
+    sharding = jax.sharding.NamedSharding(
+        jax.make_mesh((1,), ("x",), devices=jax.devices()[:1]),
+        jax.sharding.PartitionSpec(),
+    )
+    np.testing.assert_array_equal(
+        dot_general.dot_general(act, w_pre, dnums, out_sharding=sharding),
+        dot_general.dot_general(act, w, dnums, out_sharding=sharding),
+    )
+    hlo = jax.jit(fn).lower(act, w_pre).as_text()
+    self.assertNotIn("stablehlo.reduce", hlo)
+    self.assertNotIn("stablehlo.select", hlo)
+    self.assertNotIn("stablehlo.transpose", hlo)
+    for act_qt in (
+        jnp.float8_e4m3fn,
+        jnp.float8_e5m2,
+        np.dtype(jnp.float8_e4m3fn),
+        "float8_e4m3fn",
+    ):
+      self.assertTrue(
+          mxfp_dot.should_preshift_mxfp4("mxfp4", act_qt, None, dnums, 2)
+      )
+    self.assertFalse(
+        mxfp_dot.should_preshift_mxfp4("mxfp4", "float8_e4m3fn", 32, dnums, 2)
+    )
+    self.assertFalse(
+        mxfp_dot.should_preshift_mxfp4("mxfp8", "float8_e4m3fn", None, dnums, 2)
+    )
+    self.assertFalse(
+        mxfp_dot.should_preshift_mxfp4("mxfp4", None, None, dnums, 2)
+    )
+    if dtype == jnp.float32:
+      w_dq = mxfp_dot.preshift_mxfp4_weight(
+          w.replace(dequant_dtype=jnp.bfloat16)
+      )
+      self.assertEqual(w_dq.dtype, jnp.bfloat16)
+      self.assertEqual(w_dq.scale.dtype, jnp.float32)
+      self.assertEqual(w_dq.astype(jnp.float16).scale.dtype, jnp.float32)
+      self.assertEqual(mxfp_dot.unshift_mxfp4_weight(w_dq).dtype, jnp.bfloat16)
 
   def test_tiny_scale_channel_is_finite(self):
     # _E5M2_HEADROOM / s_max overflows for this scale; w_scale / s_max must be
@@ -528,10 +600,11 @@ class Mxfp4WeightDotTest(parameterized.TestCase):
     # so this column's output flushes to 0; only finiteness is checked.
     act, w = self._make_operands((8, 256), (256, 128))
     w = w.replace(scale=w.scale.at[:, 0].set(2.0**-120))
-    with jax.debug_nans(True):
-      res = mxfp_dot.mxfp_dot_general(act, w, (((1,), (0,)), ((), ())))
-    self.assertIsNotNone(res)
-    self.assertTrue(jnp.isfinite(res).all())
+    for weight in (w, mxfp_dot.preshift_mxfp4_weight(w)):
+      with jax.debug_nans(True):
+        res = mxfp_dot.mxfp_dot_general(act, weight, (((1,), (0,)), ((), ())))
+      self.assertIsNotNone(res)
+      self.assertTrue(jnp.isfinite(res).all())
 
   def test_fallback(self):
     act, w = self._make_operands((8, 256), (256, 128))

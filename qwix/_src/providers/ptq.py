@@ -19,6 +19,7 @@ import flax
 from flax import nnx
 import jax
 from qwix._src import averaging
+from qwix._src.core import mxfp_dot
 from qwix._src.core import qarray
 from qwix._src.providers import boxed_param
 from qwix._src.utils import flax_util
@@ -99,9 +100,10 @@ def quantize_params(
       # The param might not be in the shape needed for compute, in case the
       # module reshapes before compute. Abstract param has the compute shape.
       param = param.reshape(abs_param.shape)
-      param = abs_param.replace(  # pyrefly: ignore[missing-attribute]
-          array=_qarray_module.quantize(param, abs_param.how)
-      )
+      qa = _qarray_module.quantize(param, abs_param.how)
+      if isinstance(abs_param.array, mxfp_dot.PreshiftedQArray):
+        qa = mxfp_dot.preshift_mxfp4_weight(qa)
+      param = abs_param.replace(array=qa)  # pyrefly: ignore[missing-attribute]
     quantized_params[path] = param
 
   # SRQ only: compute scale and zero_point from the quant_stats.

@@ -554,6 +554,19 @@ class EinsumTest(parameterized.TestCase):
     res = einsum.einsum(einsum_str, q_lhs, q_rhs)
     self.assertEqual(res.shape, (2, 16, 128))
 
+  def test_preserves_binary_operand_order(self):
+    lhs = self._make_array((8, 64), jnp.bfloat16)
+    rhs = self._make_array((64, 4, 16), jnp.bfloat16)
+    seen = []
+
+    def _spy(a, b, dnums, **kwargs):
+      seen.append((a.shape, b.shape))
+      return jax.lax.dot_general(a, b, dnums, **kwargs)
+
+    out = einsum.einsum('TD,DNH->TNH', lhs, rhs, _qwix_dot_general=_spy)
+    self.assertEqual(seen, [((8, 64), (64, 4, 16))])
+    self.assertEqual(out.shape, (8, 4, 16))
+
 
 if __name__ == '__main__':
   absltest.main()

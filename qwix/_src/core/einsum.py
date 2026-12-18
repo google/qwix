@@ -150,7 +150,7 @@ def einsum(
       shapes=True,
       einsum_call=True,  # This is necessary for opt_einsum to return the contraction list.
   )
-  for contraction in contractions:  # pytype: disable=attribute-error # pyrefly: ignore
+  for contraction in contractions:  # pyrefly: ignore[not-iterable]
     # operand_indices: (0, 1), einsum_str: "ij,jk->ik"
     operand_indices, _, einsum_str = contraction[:3]
     if len(operand_indices) == 1:
@@ -166,6 +166,13 @@ def einsum(
       idx0, idx1 = operand_indices
       op0 = operands[idx0]
       op1 = operands[idx1]
+      # Preserve caller order so TD,DNH->TNH stays dot(act, weight) instead of
+      # emitting a swapped contraction and transpose.
+      if idx0 > idx1:
+        lhs_sub, rhs_out = einsum_str.split(',', 1)
+        rhs_sub, out_sub = rhs_out.split('->', 1)
+        op0, op1 = op1, op0
+        einsum_str = f'{rhs_sub},{lhs_sub}->{out_sub}'
       for idx in sorted(operand_indices, reverse=True):
         # Ensure we pop in correct order to avoid index shift issues
         operands.pop(idx)

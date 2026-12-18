@@ -25,6 +25,7 @@ from jax import numpy as jnp
 from jax.experimental import pallas as pl
 from qwix._src import model as qwix_model
 from qwix._src import qconfig
+from qwix._src.core import mxfp_dot
 from qwix._src.providers import boxed_param
 from qwix._src.providers import ptq
 from qwix._src.providers import qt
@@ -1002,6 +1003,59 @@ class PtqTest(parameterized.TestCase):
     self.assertFalse(
         jnp.array_equal(out, out.astype(jnp.bfloat16).astype(jnp.float32))
     )
+
+  @parameterized.parameters("dot_general", "einsum")
+  def test_mxfp4_preshift_nnx_and_linen(self, op):
+    rule = qconfig.QuantizationRule(
+        weight_qtype="mxfp4", act_qtype="float8_e4m3fn"
+    )
+    x = jax.random.normal(jax.random.key(0), (4, 64), jnp.bfloat16)
+    w_init = jax.random.normal(jax.random.key(1), (64, 32), jnp.bfloat16)
+
+    def _call(a, w, out_sharding=None):
+      if op == "dot_general":
+        return jax.lax.dot_general(
+            a, w, (((1,), (0,)), ((), ())), out_sharding=out_sharding
+        )
+      return jnp.einsum("tk,kn->tn", a, w)
+
+    class NnxMod(nnx.Module):
+
+      def __init__(self):
+        self.w = nnx.Param(w_init)
+
+      def __call__(self, a, out_sharding=None):
+        return _call(a, self.w, out_sharding)
+
+    qmod = qwix_model.quantize_model(NnxMod(), ptq.PtqProvider([rule]), x)
+    self.assertIsInstance(qmod.w.array, mxfp_dot.PreshiftedQArray)
+    out = qmod(x)
+    self.assertEqual(out.shape, (4, 32))
+    if op == "dot_general":
+      sharding = jax.sharding.NamedSharding(
+          jax.make_mesh((1,), ("x",), devices=jax.devices()[:1]),
+          jax.sharding.PartitionSpec(),
+      )
+      qsharded = qwix_model.quantize_model(
+          NnxMod(), ptq.PtqProvider([rule]), x, sharding
+      )
+      self.assertNotIsInstance(qsharded.w.array, mxfp_dot.PreshiftedQArray)
+
+    class LinenMod(nn.Module):
+
+      @nn.compact
+      def __call__(self, a):
+        w = self.param("w", lambda *_: w_init)
+        return _call(a, w)
+
+    qlinen = qwix_model.quantize_model(LinenMod(), ptq.PtqProvider([rule]))
+    abs_vars = jax.eval_shape(qlinen.init, jax.random.key(2), x)
+    self.assertIsInstance(
+        abs_vars["params"]["w"].array, mxfp_dot.PreshiftedQArray
+    )
+    qparams = ptq.quantize_params({"w": w_init}, abs_vars["params"])
+    self.assertIsInstance(qparams["w"].array, mxfp_dot.PreshiftedQArray)
+    self.assertTrue(jnp.array_equal(qlinen.apply({"params": qparams}, x), out))
 
 
 if __name__ == "__main__":
