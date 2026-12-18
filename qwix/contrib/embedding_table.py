@@ -14,6 +14,7 @@
 """Host quantization and SparseCore take utilities for embedding tables."""
 
 from collections.abc import Iterator
+import dataclasses
 import functools
 import math
 from typing import TypeAlias, cast
@@ -235,6 +236,7 @@ def quantize_table(
     table: jax.typing.ArrayLike,
     *,
     calibration_method: str = 'absmax',
+    dequant_dtype: jax.typing.DTypeLike | None = None,
     chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
 ) -> qarray.QArray:
   """Quantizes a 2D floating-point embedding table on the host in row chunks.
@@ -255,6 +257,10 @@ def quantize_table(
       float32-representable values.
     calibration_method: Calibration method string (`'absmax'` or
       `'fixed,<lower>,<upper>'`).
+    dequant_dtype: Optional dequantized dtype stored on the returned `QArray`
+      (e.g., `jnp.bfloat16`) while keeping `float32` scales. If `None`,
+      `dequant_dtype` is left unset and `QArray.dtype` follows `scale.dtype`
+      (`float32`).
     chunk_bytes: Host chunk budget in bytes for peak-memory control.
 
   Returns:
@@ -262,10 +268,14 @@ def quantize_table(
     allocation).
 
   Raises:
-    ValueError: If `calibration_method`, `table` shape or dtype, `chunk_bytes`,
-      or any value in `table` (non-finite after float32 conversion) is invalid.
+    ValueError: If `calibration_method`, `dequant_dtype`, `table` shape or
+      dtype, `chunk_bytes`, or any value in `table` (non-finite after float32
+      conversion) is invalid.
   """
   fixed_bounds = _parse_calibration_method(calibration_method)
+  if dequant_dtype is not None:
+    # Validate before allocating or scanning a potentially large host table.
+    dequant_dtype = qarray.canonicalize_dequant_dtype(dequant_dtype)
 
   table_arr = (
       table if isinstance(table, (np.ndarray, jax.Array)) else np.asarray(table)
@@ -313,7 +323,10 @@ def quantize_table(
       qvalue[start:end] = np.clip(q, -_INT8_MAX, _INT8_MAX).astype(np.int8)
       scale[start:end] = absmax * _INV_INT8_MAX
   return qarray.QArray(
-      cast(jax.Array, qvalue), cast(jax.Array, scale), qtype=jnp.int8
+      cast(jax.Array, qvalue),
+      cast(jax.Array, scale),
+      qtype=jnp.int8,
+      dequant_dtype=dequant_dtype,
   )
 
 
@@ -324,8 +337,8 @@ def dequantize_table(
 ) -> np.ndarray:
   """Dequantizes a quantized embedding table on host CPU in row chunks.
 
-  Delegates each chunk to `qarray.dequantize`, which multiplies in
-  `qtable.scale.dtype` (e.g. `bfloat16`) before converting to `float32`.
+  Delegates each chunk to `qarray.dequantize`, which outputs `qtable.dtype`
+  (e.g. `bfloat16`), before converting to `float32`.
 
   Args:
     qtable: 2D quantized embedding table of shape `[N, D]`.
@@ -352,7 +365,7 @@ def dequantize_table(
     )
     with jax.default_device(cpu):
       chunk_dq = qarray.dequantize(
-          qarray.QArray(qval_chunk, scale_chunk, qtype=qtable.qtype)
+          dataclasses.replace(qtable, qvalue=qval_chunk, scale=scale_chunk)
       )
     out[start:end] = np.asarray(chunk_dq, dtype=np.float32)
   return out
@@ -424,7 +437,7 @@ def sparsecore_take(
   if isinstance(table, qarray.QArray):
     num_rows, dim, per_row_scale = _validate_qtable(table)
     if indices_arr.size == 0:
-      return jnp.zeros((*indices_arr.shape, dim), dtype=table.scale.dtype)
+      return jnp.zeros((*indices_arr.shape, dim), dtype=table.dtype)
     in_bounds, oob = take._prepare_indices(  # pylint: disable=protected-access
         indices_arr, num_rows, mode
     )
@@ -439,10 +452,10 @@ def sparsecore_take(
     # Reshape gathered codes before dequantizing so XLA keeps them in VMEM and
     # fuses TensorCore dequantization with downstream OOB masking/reductions.
     rows = qarray.dequantize(
-        qarray.QArray(
-            codes.reshape((*in_bounds.shape, dim)),
-            scale_rows,
-            qtype=table.qtype,
+        dataclasses.replace(
+            table,
+            qvalue=codes.reshape((*in_bounds.shape, dim)),
+            scale=scale_rows,
         )
     )
   else:

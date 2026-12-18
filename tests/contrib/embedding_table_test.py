@@ -154,6 +154,11 @@ class EmbeddingTableTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'chunk_bytes must be positive'):
       embedding_table.dequantize_table(qtable, chunk_bytes=0)
 
+    # Invalid dequant_dtype fails before scanning table values (even with NaN).
+    nan_table = np.full((2, 4), np.nan, dtype=np.float32)
+    with self.assertRaisesRegex(ValueError, 'not a valid dequant_dtype'):
+      embedding_table.quantize_table(nan_table, dequant_dtype=jnp.int32)
+
     for _, calibration_method in _CALIBRATION_METHODS:
       for bad_val, dtype in (
           (np.nan, np.float32),
@@ -185,6 +190,7 @@ class EmbeddingTableTest(parameterized.TestCase):
     self.assertIsInstance(full.qvalue, np.ndarray)
     self.assertIsInstance(full.scale, np.ndarray)
     self.assertIsNone(full.zero_point)
+    self.assertIsNone(full.dequant_dtype)
 
     # Chunk-size invariance on both quantize_table and dequantize_table.
     full_dq = embedding_table.dequantize_table(full)
@@ -717,15 +723,23 @@ class EmbeddingTableTest(parameterized.TestCase):
     return matches
 
   @parameterized.parameters(
-      (False, jnp.float32, 16, (4, 3), True),
-      (True, jnp.float32, 16, (4, 3), True),
-      (True, jnp.bfloat16, 16, (4, 3), True),
-      (True, jnp.float32, 1, (4, 3), True),
-      (True, jnp.float32, 16, (), False),
-      (True, jnp.float32, 16, (1,), False),
+      (False, jnp.float32, None, 16, (4, 3), True),
+      (True, jnp.float32, None, 16, (4, 3), True),
+      (True, jnp.bfloat16, None, 16, (4, 3), True),
+      (False, jnp.float32, jnp.bfloat16, 16, (4, 3), True),
+      (True, jnp.float32, jnp.bfloat16, 16, (4, 3), True),
+      (True, jnp.float32, None, 1, (4, 3), True),
+      (True, jnp.float32, None, 16, (), False),
+      (True, jnp.float32, None, 16, (1,), False),
   )
   def test_tpu_export_sparsecore_compute_on(
-      self, per_row_scale, scale_dtype, dim, ids_shape, expect_compute_on
+      self,
+      per_row_scale,
+      scale_dtype,
+      dequant_dtype,
+      dim,
+      ids_shape,
+      expect_compute_on,
   ):
     qtable_spec = qarray.QArray(
         cast(jax.Array, jax.ShapeDtypeStruct((32, dim), jnp.int8)),
@@ -734,6 +748,7 @@ class EmbeddingTableTest(parameterized.TestCase):
             jax.ShapeDtypeStruct((32 if per_row_scale else 1, 1), scale_dtype),
         ),
         qtype=jnp.int8,
+        dequant_dtype=dequant_dtype,
     )
     ids_spec = jax.ShapeDtypeStruct(ids_shape, jnp.int32)
     op_fn = embedding_table.sparsecore_take
@@ -741,6 +756,8 @@ class EmbeddingTableTest(parameterized.TestCase):
     exported = jax.export.export(jax.jit(op_fn), platforms=('tpu',))(
         qtable_spec, ids_spec
     )
+    expected_dtype = scale_dtype if dequant_dtype is None else dequant_dtype
+    self.assertEqual(exported.out_avals[0].dtype, expected_dtype)
     matches = self._extract_tpu_compute_on(
         jax.make_jaxpr(op_fn)(qtable_spec, ids_spec)
     )
@@ -759,6 +776,122 @@ class EmbeddingTableTest(parameterized.TestCase):
     if per_row_scale:
       expected_slice_sizes.append((1,))
     self.assertEqual(gather_slice_sizes, expected_slice_sizes)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='per_row_f32_scale_bf16_dequant',
+          # 3 * (1 + 2**-8) = 3.01171875 -> 3.015625 in bf16 (vs. 3.0 if the
+          # scale were rounded to bf16 before multiplying).
+          scale=[[1.0 + 2**-8], [0.5]],
+          scale_dtype=jnp.float32,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[3.015625, -3.015625], [1.0, 2.5]],
+      ),
+      dict(
+          testcase_name='per_tensor_f32_scale_bf16_dequant',
+          scale=[[1.0 + 2**-8]],
+          scale_dtype=jnp.float32,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[3.015625, -3.015625], [2.0, 5.03125]],
+      ),
+      dict(
+          testcase_name='per_row_bf16_scale_f32_dequant',
+          # 3 * (1 + 2**-7) = 3.0234375 in f32 (vs. 3.03125 if multiplied in
+          # bf16).
+          scale=[[1.0 + 2**-7], [0.5]],
+          scale_dtype=jnp.bfloat16,
+          dequant_dtype=jnp.float32,
+          expected=[[3.0234375, -3.0234375], [1.0, 2.5]],
+      ),
+  )
+  def test_pinned_dequant_dtype_dequantize_and_sparsecore_take(
+      self, scale, scale_dtype, dequant_dtype, expected
+  ):
+    qtable = qarray.QArray(
+        jnp.array([[3, -3], [2, 5]], dtype=jnp.int8),
+        jnp.array(scale, dtype=scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=dequant_dtype,
+    )
+
+    dq = embedding_table.dequantize_table(qtable, chunk_bytes=1)
+    self.assertEqual(dq.dtype, np.float32)
+    np.testing.assert_array_equal(dq, np.array(expected, dtype=np.float32))
+
+    ids = jnp.array([0, 1], dtype=jnp.int32)
+    sc_out = jax.jit(embedding_table.sparsecore_take)(qtable, ids)
+    self.assertEqual(sc_out.dtype, dequant_dtype)
+    np.testing.assert_array_equal(
+        np.asarray(sc_out), np.asarray(jnp.array(expected, dtype=dequant_dtype))
+    )
+
+    empty_out = embedding_table.sparsecore_take(
+        qtable, jnp.zeros((0,), dtype=jnp.int32)
+    )
+    self.assertEqual(empty_out.shape, (0, 2))
+    self.assertEqual(empty_out.dtype, dequant_dtype)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='absmax',
+          calibration_method='absmax',
+          # Row 0 scale is 1 + 2**-8 = 1.00390625 (rounds to 1.0 in bf16);
+          # 3 * scale = 3.01171875 -> 3.015625 in bf16 (vs. 3.0 with bf16
+          # scale), and 127 * scale = 127.49609375 -> 127.5 in bf16.
+          table=[
+              [3.01171875, -3.01171875, 127.49609375, 0.0],
+              [0.5, -1.0, 2.5, 63.5],
+          ],
+          expected=[
+              [3.015625, -3.015625, 127.5, 0.0],
+              [0.5, -1.0, 2.5, 63.5],
+          ],
+      ),
+      dict(
+          testcase_name='fixed_range',
+          # step = (127.49609375 - (-128.5)) / 255 = 1 + 2**-8 = 1.00390625.
+          calibration_method='fixed,-128.5,127.49609375',
+          table=[
+              [3.01171875, -3.01171875, 127.49609375, 0.0],
+              [0.0, 2.0078125, 5.01953125, 127.49609375],
+          ],
+          expected=[
+              [3.015625, -3.015625, 127.5, 0.0],
+              [0.0, 2.0, 5.03125, 127.5],
+          ],
+      ),
+  )
+  def test_quantize_table_dequant_dtype(
+      self, calibration_method, table, expected
+  ):
+    table_arr = np.array(table, dtype=np.float32)
+    default_qt = embedding_table.quantize_table(
+        table_arr, calibration_method=calibration_method
+    )
+    qtable = embedding_table.quantize_table(
+        table_arr,
+        calibration_method=calibration_method,
+        dequant_dtype=jnp.bfloat16,
+    )
+    self.assertIsInstance(qtable.qvalue, np.ndarray)
+    self.assertIsInstance(qtable.scale, np.ndarray)
+    self.assertEqual(qtable.scale.dtype, np.float32)
+    self.assertEqual(qtable.dequant_dtype, jnp.dtype(jnp.bfloat16))
+    self.assertEqual(qtable.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(qtable.qvalue, default_qt.qvalue)
+    np.testing.assert_array_equal(qtable.scale, default_qt.scale)
+
+    dq = embedding_table.dequantize_table(qtable)
+    self.assertEqual(dq.dtype, np.float32)
+    np.testing.assert_array_equal(dq, np.array(expected, dtype=np.float32))
+
+    ids = jnp.array([0, 1], dtype=jnp.int32)
+    sc_out = jax.jit(embedding_table.sparsecore_take)(qtable, ids)
+    self.assertEqual(sc_out.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(
+        np.asarray(sc_out),
+        np.asarray(jnp.array(expected, dtype=jnp.bfloat16)),
+    )
 
 
 if __name__ == '__main__':

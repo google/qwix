@@ -106,12 +106,11 @@ class QArray:
     if self.qtype is None:
       object.__setattr__(self, 'qtype', self.qvalue.dtype)
     if self.dequant_dtype is not None:
-      dequant_dtype = jax.dtypes.canonicalize_dtype(self.dequant_dtype)
-      if not numerics.should_quantize(dequant_dtype):
-        raise ValueError(
-            f'{dequant_dtype} is not a valid dequant_dtype for QArray.'
-        )
-      object.__setattr__(self, 'dequant_dtype', dequant_dtype)
+      object.__setattr__(
+          self,
+          'dequant_dtype',
+          canonicalize_dequant_dtype(self.dequant_dtype),
+      )
 
   def astype(self, dtype: jax.typing.DTypeLike) -> 'QArray':
     """Cast the dequant type to the given dtype.
@@ -253,6 +252,21 @@ def _is_broadcastable_shape(
       (a == 0 and b in (0, 1)) or (a > 0 and b > 0 and a % b == 0)
       for a, b in zip(qvalue_shape, param_shape)
   )
+
+
+def canonicalize_dequant_dtype(
+    dequant_dtype: jax.typing.DTypeLike,
+) -> jnp.dtype:
+  """Validates and canonicalizes a `QArray.dequant_dtype` value."""
+  try:
+    dtype = jax.dtypes.canonicalize_dtype(dequant_dtype)
+  except TypeError as err:
+    raise ValueError(
+        f'{dequant_dtype!r} is not a valid dequant_dtype for QArray.'
+    ) from err
+  if not numerics.should_quantize(dtype):
+    raise ValueError(f'{dtype} is not a valid dequant_dtype for QArray.')
+  return dtype
 
 
 def validate_qarray(array: QArray):
