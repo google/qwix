@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import functools
 from unittest import mock
 from absl.testing import absltest
@@ -1033,6 +1034,53 @@ class DotGeneralTest(parameterized.TestCase):
         lhs
     )
     np.testing.assert_allclose(grad, expected, rtol=1e-5, atol=1e-5)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='fast_channelwise_remaining',
+          channelwise_axes=(1,),
+          qtype=jnp.int8,
+          expected_impl_name='_fast_dot_general',
+      ),
+      dict(
+          testcase_name='fold_channelwise_contracting',
+          channelwise_axes=(0,),
+          qtype=jnp.int8,
+          expected_impl_name='_fold_scale_dot_general',
+      ),
+      dict(
+          testcase_name='slow_nf4',
+          channelwise_axes=(1,),
+          qtype='nf4',
+          expected_impl_name='_slow_dot_general',
+      ),
+  )
+  def test_dot_general_pinned_bf16_with_f32_scale_outputs_bf16(
+      self, channelwise_axes, qtype, expected_impl_name
+  ):
+    lhs = jnp.ones((8, 16), jnp.bfloat16)
+    rhs_fp = jnp.ones((16, 12), jnp.bfloat16)
+    rhs = dataclasses.replace(
+        qarray.quantize_api(
+            rhs_fp,
+            qtype,
+            channelwise_axes=channelwise_axes,
+            scale_dtype=jnp.float32,
+        ),
+        dequant_dtype=jnp.bfloat16,
+    )
+    self.assertEqual(rhs.scale.dtype, jnp.float32)
+    self.assertEqual(rhs.dtype, jnp.bfloat16)
+    expected_impl = getattr(dot_general, expected_impl_name)
+    with mock.patch.object(
+        dot_general, expected_impl_name, wraps=expected_impl
+    ) as mock_impl:
+      out = dot_general.dot_general(lhs, rhs, (([1], [0]), ([], [])))
+    mock_impl.assert_called_once()
+    self.assertEqual(out.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(
+        np.asarray(out), np.full((8, 12), 16.0, dtype=np.float32)
+    )
 
 
 if __name__ == '__main__':

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import os
 from typing import Collection, Mapping
 
@@ -827,6 +828,291 @@ class QArrayTest(parameterized.TestCase):
             g_unreduced, w, calibration, how.calibration_method
         )
         self.assertEqual(clipped.sharding.spec.unreduced, frozenset({'x'}))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='floating',
+          dequant_dtype=None,
+          expected_dtype=jnp.float32,
+      ),
+      dict(
+          testcase_name='pinned_scalar_type',
+          dequant_dtype=jnp.bfloat16,
+          expected_dtype=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='pinned_np_dtype',
+          dequant_dtype=jnp.dtype('bfloat16'),
+          expected_dtype=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='pinned_str',
+          dequant_dtype='bfloat16',
+          expected_dtype=jnp.bfloat16,
+      ),
+  )
+  def test_dequant_dtype_floating_and_pinned(
+      self, dequant_dtype, expected_dtype
+  ):
+    qa = qarray.QArray(
+        jnp.ones((2, 4), jnp.int8),
+        jnp.ones((2, 1), jnp.float32),
+        dequant_dtype=dequant_dtype,
+    )
+    self.assertEqual(qa.dtype, expected_dtype)
+    self.assertIsInstance(qa.dtype, jnp.dtype)
+
+  def test_dequant_dtype_canonicalizes_float64_when_x64_disabled(self):
+    with jax.enable_x64(False):
+      qa = qarray.QArray(
+          jnp.ones((2, 4), jnp.int8),
+          jnp.ones((2, 1), jnp.float32),
+          dequant_dtype=jnp.float64,
+      )
+      self.assertEqual(qa.dtype, jnp.float32)
+      self.assertEqual(qa.dequant_dtype, jnp.dtype(jnp.float32))
+      self.assertEqual(qarray.dequantize(qa).dtype, jnp.float32)
+
+      casted = dataclasses.replace(qa, dequant_dtype=jnp.bfloat16).astype(float)
+      self.assertEqual(casted.dtype, jnp.float32)
+      self.assertEqual(qarray.dequantize(casted).dtype, jnp.float32)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='floating_casts_scale',
+          dequant_dtype=None,
+          target_dtype=jnp.bfloat16,
+          expected_scale_dtype=jnp.bfloat16,
+          expected_dequant_dtype=None,
+      ),
+      dict(
+          testcase_name='pinned_preserves_scale',
+          dequant_dtype=jnp.bfloat16,
+          target_dtype=jnp.float16,
+          expected_scale_dtype=jnp.float32,
+          expected_dequant_dtype=jnp.dtype(jnp.float16),
+      ),
+  )
+  def test_dequant_dtype_astype(
+      self,
+      dequant_dtype,
+      target_dtype,
+      expected_scale_dtype,
+      expected_dequant_dtype,
+  ):
+    qa = qarray.QArray(
+        jnp.ones((2, 2), jnp.int8),
+        jnp.array([[2.0], [4.0]], jnp.float32),
+        dequant_dtype=dequant_dtype,
+    )
+    self.assertEqual(qa.scale.dtype, jnp.float32)
+    self.assertTrue(
+        jnp.array_equal(qa.scale, jnp.array([[2.0], [4.0]], jnp.float32))
+    )
+
+    casted = qa.astype(target_dtype)
+    self.assertEqual(casted.dtype, target_dtype)
+    self.assertEqual(casted.scale.dtype, expected_scale_dtype)
+    self.assertEqual(casted.dequant_dtype, expected_dequant_dtype)
+    self.assertTrue(
+        jnp.array_equal(
+            casted.scale, jnp.array([[2.0], [4.0]], expected_scale_dtype)
+        )
+    )
+
+  def test_floating_scale_replace_updates_dtype(self):
+    qa = qarray.QArray(
+        jnp.array([[2, -4]], jnp.int8),
+        jnp.array([[0.5]], jnp.float32),
+    )
+    self.assertEqual(qa.dtype, jnp.float32)
+    replaced = dataclasses.replace(qa, scale=qa.scale.astype(jnp.bfloat16))
+    self.assertIsNone(replaced.dequant_dtype)
+    self.assertEqual(replaced.dtype, jnp.bfloat16)
+    dq = qarray.dequantize(replaced)
+    self.assertEqual(dq.dtype, jnp.bfloat16)
+    self.assertTrue(jnp.array_equal(dq, jnp.array([[1.0, -2.0]], jnp.bfloat16)))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='symmetric',
+          qvalue=[[2, -4]],
+          scale=[[0.5]],
+          scale_dtype=jnp.float32,
+          zero_point=None,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[1.0, -2.0]],
+      ),
+      dict(
+          testcase_name='asymmetric',
+          qvalue=[[3, 1]],
+          scale=[[0.5]],
+          scale_dtype=jnp.float32,
+          zero_point=[[1]],
+          dequant_dtype=jnp.bfloat16,
+          expected=[[1.0, 0.0]],
+      ),
+      dict(
+          testcase_name='computes_in_promoted_dtype_before_cast',
+          qvalue=[[3, -3]],
+          scale=[[1.0 + 2**-8]],
+          scale_dtype=jnp.float32,
+          zero_point=None,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[3.015625, -3.015625]],
+      ),
+      dict(
+          testcase_name='scale_narrower_than_dequant_dtype',
+          qvalue=[[3, -3]],
+          scale=[[1.0 + 2**-7]],
+          scale_dtype=jnp.bfloat16,
+          zero_point=None,
+          dequant_dtype=jnp.float32,
+          expected=[[3.0234375, -3.0234375]],
+      ),
+  )
+  def test_dequantize_pinned_with_different_scale_dtype(
+      self, qvalue, scale, scale_dtype, zero_point, dequant_dtype, expected
+  ):
+    qa = qarray.QArray(
+        jnp.array(qvalue, jnp.int8),
+        jnp.array(scale, scale_dtype),
+        zero_point=(
+            None if zero_point is None else jnp.array(zero_point, jnp.int8)
+        ),
+        dequant_dtype=dequant_dtype,
+    )
+    dq = qarray.dequantize(qa)
+    self.assertEqual(dq.dtype, dequant_dtype)
+    self.assertTrue(jnp.array_equal(dq, jnp.array(expected, dequant_dtype)))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='fp8_f32_scale_bf16_dequant',
+          rhs_qtype=jnp.float8_e4m3fn,
+          rhs_dequant_dtype=jnp.bfloat16,
+          preferred_element_type=None,
+          expected_acc=jnp.bfloat16,
+          expected_res=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='int8_f32_scale_bf16_dequant',
+          rhs_qtype=jnp.int8,
+          rhs_dequant_dtype=jnp.bfloat16,
+          preferred_element_type=None,
+          expected_acc=jnp.bfloat16,
+          expected_res=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='explicit_preferred_f32',
+          rhs_qtype=jnp.float8_e4m3fn,
+          rhs_dequant_dtype=jnp.bfloat16,
+          preferred_element_type=jnp.float32,
+          expected_acc=jnp.float32,
+          expected_res=jnp.float32,
+      ),
+      dict(
+          testcase_name='explicit_preferred_bf16_with_f32_dequant',
+          rhs_qtype=jnp.float8_e4m3fn,
+          rhs_dequant_dtype=jnp.float32,
+          preferred_element_type=jnp.bfloat16,
+          expected_acc=jnp.bfloat16,
+          expected_res=jnp.bfloat16,
+      ),
+  )
+  def test_get_accumulator_and_result_type_pinned(
+      self,
+      rhs_qtype,
+      rhs_dequant_dtype,
+      preferred_element_type,
+      expected_acc,
+      expected_res,
+  ):
+    lhs = jnp.ones((2, 4), dtype=jnp.bfloat16)
+    rhs = qarray.QArray(
+        jnp.ones((4, 2), dtype=rhs_qtype),
+        jnp.ones((4, 1), dtype=jnp.float32),
+        dequant_dtype=rhs_dequant_dtype,
+    )
+    acc, res = qarray.get_accumulator_and_result_type(
+        lhs, rhs, preferred_element_type=preferred_element_type
+    )
+    self.assertEqual(acc, expected_acc)
+    self.assertEqual(res, expected_res)
+
+  def test_get_accumulator_and_result_type_pinned_int_x_int(self):
+    lhs = qarray.QArray(
+        jnp.ones((2, 4), jnp.int8),
+        jnp.ones((2, 1), jnp.float32),
+        dequant_dtype=jnp.bfloat16,
+    )
+    rhs = qarray.QArray(
+        jnp.ones((4, 2), jnp.int8),
+        jnp.ones((1, 2), jnp.float32),
+        dequant_dtype=jnp.bfloat16,
+    )
+    acc, res = qarray.get_accumulator_and_result_type(
+        lhs, rhs, preferred_element_type=None
+    )
+    self.assertEqual(acc, jnp.int32)
+    self.assertEqual(res, jnp.bfloat16)
+
+  def test_rejects_invalid_dequant_dtype_and_scale_dtype(self):
+    qvalue = jnp.ones((2, 2), jnp.int8)
+    scale = jnp.ones((2, 1), jnp.float32)
+    with self.assertRaisesRegex(
+        ValueError, 'int32 is not a valid dequant_dtype for QArray'
+    ):
+      qarray.QArray(qvalue, scale, dequant_dtype=jnp.int32)
+    pinned = qarray.QArray(qvalue, scale, dequant_dtype=jnp.bfloat16)
+    with self.assertRaisesRegex(
+        ValueError, 'int32 is not a valid dequant_dtype for QArray'
+    ):
+      pinned.astype(jnp.int32)
+
+    invalid_scale = qarray.QArray(qvalue, jnp.ones((2, 1), jnp.int8))
+    with self.assertRaisesRegex(ValueError, 'is not a valid type for scale'):
+      qarray.validate_qarray(invalid_scale)
+
+  def test_dequant_dtype_pytree_behavior(self):
+    qv = jnp.ones((2, 4), jnp.int8)
+    qa_float_bf16 = qarray.QArray(qv, jnp.ones((2, 1), jnp.bfloat16))
+    qa_float_f32 = qarray.QArray(qv, jnp.ones((2, 1), jnp.float32))
+    self.assertEqual(
+        jax.tree.structure(qa_float_bf16), jax.tree.structure(qa_float_f32)
+    )
+
+    qa_pinned_scalar = qarray.QArray(
+        qv, jnp.ones((2, 1), jnp.float32), dequant_dtype=jnp.bfloat16
+    )
+    qa_pinned_dtype = qarray.QArray(
+        qv, jnp.ones((2, 1), jnp.float32), dequant_dtype=jnp.dtype('bfloat16')
+    )
+    qa_pinned_str = qarray.QArray(
+        qv, jnp.ones((2, 1), jnp.float32), dequant_dtype='bfloat16'
+    )
+    self.assertNotEqual(
+        jax.tree.structure(qa_float_f32), jax.tree.structure(qa_pinned_scalar)
+    )
+    self.assertEqual(
+        jax.tree.structure(qa_pinned_scalar),
+        jax.tree.structure(qa_pinned_dtype),
+    )
+    self.assertEqual(
+        jax.tree.structure(qa_pinned_scalar), jax.tree.structure(qa_pinned_str)
+    )
+
+    pspec_qa = qarray.QArray(
+        jax.sharding.PartitionSpec('x'),
+        jax.sharding.PartitionSpec(None),
+        qtype=jnp.int8,
+    )
+    mapped = jax.tree.map(
+        lambda p: jax.sharding.PartitionSpec(*p, 'y'), pspec_qa
+    )
+    self.assertIsNone(mapped.dequant_dtype)
+    self.assertEqual(mapped.qvalue, jax.sharding.PartitionSpec('x', 'y'))
+    self.assertEqual(mapped.scale, jax.sharding.PartitionSpec(None, 'y'))
 
 
 if __name__ == '__main__':

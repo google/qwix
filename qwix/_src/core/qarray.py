@@ -50,6 +50,12 @@ class QArray:
     qtype: The logical type of the qvalue, which could be different from the
       dtype used for storage in qvalue. If None, the qvalue's dtype will be used
       as the logical type.
+    dequant_dtype: The dtype of the dequantized array, which could be different
+      from the scale's dtype. If None, the scale's dtype will be used as the
+      dequantized dtype, and it follows the scale if the scale is cast. Not
+      every function carries this field yet: dequantize, astype and the result
+      dtype of the dot, conv and einsum ops honor it, but functions that build a
+      new QArray from an existing one may drop it.
   """
 
   qvalue: jax.Array
@@ -58,13 +64,22 @@ class QArray:
   qtype: jax.typing.DTypeLike = flax.struct.field(
       pytree_node=False, default=None
   )
+  dequant_dtype: jax.typing.DTypeLike | None = flax.struct.field(
+      pytree_node=False, default=None, kw_only=True
+  )
 
   # Array-like methods.
   shape = property(lambda self: self.qvalue.shape)
   ndim = property(lambda self: self.qvalue.ndim)
-  dtype = property(lambda self: self.scale.dtype)
   T = property(lambda self: self.transpose())
   mT = property(lambda self: jax.tree.map(lambda x: x.mT, self))  # pylint: disable=invalid-name
+
+  @property
+  def dtype(self) -> jnp.dtype:
+    """The dequantized dtype of the array."""
+    if self.dequant_dtype is None:
+      return self.scale.dtype
+    return jnp.dtype(self.dequant_dtype)
 
   @property
   def scale_tile_shape(self) -> tuple[int, ...]:
@@ -90,10 +105,31 @@ class QArray:
   def __post_init__(self):
     if self.qtype is None:
       object.__setattr__(self, 'qtype', self.qvalue.dtype)
+    if self.dequant_dtype is not None:
+      dequant_dtype = jax.dtypes.canonicalize_dtype(self.dequant_dtype)
+      if not numerics.should_quantize(dequant_dtype):
+        raise ValueError(
+            f'{dequant_dtype} is not a valid dequant_dtype for QArray.'
+        )
+      object.__setattr__(self, 'dequant_dtype', dequant_dtype)
 
   def astype(self, dtype: jax.typing.DTypeLike) -> 'QArray':
-    """Cast the dequant type to the given dtype."""
-    return dataclasses.replace(self, scale=self.scale.astype(dtype))
+    """Cast the dequant type to the given dtype.
+
+    When `dequant_dtype` is None, casts `scale` so `dtype` follows
+    `scale.dtype`. When `dequant_dtype` is set, replaces `dequant_dtype`
+    without modifying `scale`. To keep `scale` unchanged by later casts, set
+    `dequant_dtype` first, even to the current `scale.dtype`.
+
+    Args:
+      dtype: The target dequantized dtype.
+
+    Returns:
+      A new QArray with the updated dtype.
+    """
+    if self.dequant_dtype is None:
+      return dataclasses.replace(self, scale=self.scale.astype(dtype))
+    return dataclasses.replace(self, dequant_dtype=dtype)
 
   def swapaxes(self, axis1: int, axis2: int) -> 'QArray':
     return jax.tree.map(lambda x: x.swapaxes(axis1, axis2), self)
@@ -759,16 +795,20 @@ def dequantize(array: QArray) -> jax.Array:
     array: The quantized array to dequantize.
 
   Returns:
-    The dequantized array, whose dtype is the same as the scale's dtype.
+    The dequantized array, whose dtype matches `array.dtype` (which equals
+    `array.scale.dtype` when `dequant_dtype` is None).
   """
   validate_qarray(array)
+  compute_dtype = jnp.promote_types(array.dtype, array.scale.dtype)
   qvalue = numerics.convert_from(array.qvalue, array.qtype)
-  qvalue = qvalue.astype(array.scale.dtype)
+  qvalue = qvalue.astype(compute_dtype)
   if array.zero_point is not None:
     qvalue = call_with_generic_broadcast(
-        jnp.subtract, qvalue, array.zero_point.astype(qvalue.dtype)
+        jnp.subtract, qvalue, array.zero_point.astype(compute_dtype)
     )
-  return call_with_generic_broadcast(jnp.multiply, qvalue, array.scale)
+  scale = array.scale.astype(compute_dtype)
+  res = call_with_generic_broadcast(jnp.multiply, qvalue, scale)
+  return res.astype(array.dtype)
 
 
 def clip_to_calibration(
@@ -879,7 +919,7 @@ def get_accumulator_and_result_type(
   for arg in args:
     if isinstance(arg, QArray):
       qvalue_dtypes.append(arg.qvalue.dtype)  # note qtype can be different.
-      dequant_dtypes.append(arg.scale.dtype)
+      dequant_dtypes.append(arg.dtype)
     else:
       qvalue_dtypes.append(arg.dtype)
       dequant_dtypes.append(arg.dtype)

@@ -19,7 +19,7 @@ natively packs `jnp.int4` to 0.5 bytes/element in TPU and GPU HBM. See
 .. autoclass:: qwix.QArray
   :members:
   :undoc-members:
-  :exclude-members: qvalue, scale, zero_point, qtype
+  :exclude-members: qvalue, scale, zero_point, qtype, dequant_dtype
 
 .. autofunction:: qwix.quantize
 .. autofunction:: qwix.dequantize
