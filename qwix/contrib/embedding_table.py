@@ -14,6 +14,7 @@
 """Host quantization and SparseCore take utilities for embedding tables."""
 
 from collections.abc import Iterator
+import dataclasses
 import functools
 import math
 from typing import TypeAlias, cast
@@ -324,8 +325,8 @@ def dequantize_table(
 ) -> np.ndarray:
   """Dequantizes a quantized embedding table on host CPU in row chunks.
 
-  Delegates each chunk to `qarray.dequantize`, which multiplies in
-  `qtable.scale.dtype` (e.g. `bfloat16`) before converting to `float32`.
+  Delegates each chunk to `qarray.dequantize`, which outputs `qtable.dtype`
+  (e.g. `bfloat16`), before converting to `float32`.
 
   Args:
     qtable: 2D quantized embedding table of shape `[N, D]`.
@@ -352,7 +353,7 @@ def dequantize_table(
     )
     with jax.default_device(cpu):
       chunk_dq = qarray.dequantize(
-          qarray.QArray(qval_chunk, scale_chunk, qtype=qtable.qtype)
+          dataclasses.replace(qtable, qvalue=qval_chunk, scale=scale_chunk)
       )
     out[start:end] = np.asarray(chunk_dq, dtype=np.float32)
   return out
@@ -424,7 +425,7 @@ def sparsecore_take(
   if isinstance(table, qarray.QArray):
     num_rows, dim, per_row_scale = _validate_qtable(table)
     if indices_arr.size == 0:
-      return jnp.zeros((*indices_arr.shape, dim), dtype=table.scale.dtype)
+      return jnp.zeros((*indices_arr.shape, dim), dtype=table.dtype)
     in_bounds, oob = take._prepare_indices(  # pylint: disable=protected-access
         indices_arr, num_rows, mode
     )
@@ -439,10 +440,10 @@ def sparsecore_take(
     # Reshape gathered codes before dequantizing so XLA keeps them in VMEM and
     # fuses TensorCore dequantization with downstream OOB masking/reductions.
     rows = qarray.dequantize(
-        qarray.QArray(
-            codes.reshape((*in_bounds.shape, dim)),
-            scale_rows,
-            qtype=table.qtype,
+        dataclasses.replace(
+            table,
+            qvalue=codes.reshape((*in_bounds.shape, dim)),
+            scale=scale_rows,
         )
     )
   else:
