@@ -1064,6 +1064,15 @@ class QArrayTest(parameterized.TestCase):
         ValueError, 'int32 is not a valid dequant_dtype for QArray'
     ):
       qarray.QArray(qvalue, scale, dequant_dtype=jnp.int32)
+    for bad_dtype in ('nf4', object()):
+      with self.assertRaisesRegex(
+          ValueError, 'is not a valid dequant_dtype for QArray'
+      ):
+        qarray.QArray(
+            qvalue,
+            scale,
+            dequant_dtype=bad_dtype,  # type: ignore[arg-type]
+        )
     pinned = qarray.QArray(qvalue, scale, dequant_dtype=jnp.bfloat16)
     with self.assertRaisesRegex(
         ValueError, 'int32 is not a valid dequant_dtype for QArray'

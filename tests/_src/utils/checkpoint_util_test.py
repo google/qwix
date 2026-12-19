@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import dataclasses
 import math
 import os
 from typing import Any
@@ -826,6 +827,124 @@ class PrequantizedPtqTest(parameterized.TestCase):
         ),
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="pinned_qarray_template",
+          use_dict_template=False,
+          dequant_dtype=jnp.bfloat16,
+          expected_dequant_dtype=jnp.dtype(jnp.bfloat16),
+          expected_dtype=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="floating_qarray_template",
+          use_dict_template=False,
+          dequant_dtype=None,
+          expected_dequant_dtype=None,
+          expected_dtype=jnp.float32,
+      ),
+      dict(
+          testcase_name="dict_template_floating",
+          use_dict_template=True,
+          dequant_dtype=None,
+          expected_dequant_dtype=None,
+          expected_dtype=jnp.float32,
+      ),
+  )
+  def test_process_and_requantize_quantized_param_dequant_dtype(
+      self,
+      use_dict_template,
+      dequant_dtype,
+      expected_dequant_dtype,
+      expected_dtype,
+  ):
+    if use_dict_template:
+      same_schema_template = {
+          "qvalue": jax.ShapeDtypeStruct((2, 2), jnp.int8),
+          "scale": jax.ShapeDtypeStruct((1, 2), jnp.float32),
+      }
+      req_template = {
+          "qvalue": jax.ShapeDtypeStruct((4, 2), jnp.int4),
+          "scale": jax.ShapeDtypeStruct((1, 2), jnp.float32),
+      }
+    else:
+      same_schema_template = qarray.QArray(
+          qvalue=jax.ShapeDtypeStruct((2, 2), jnp.int8),
+          scale=jax.ShapeDtypeStruct((1, 2), jnp.float32),
+          qtype=jnp.int8,
+          dequant_dtype=dequant_dtype,
+      )
+      req_template = qarray.QArray(
+          qvalue=jax.ShapeDtypeStruct((4, 2), jnp.int4),
+          scale=jax.ShapeDtypeStruct((1, 2), jnp.float32),
+          qtype=jnp.int4,
+          dequant_dtype=dequant_dtype,
+      )
+
+    same_ckpt = {
+        "qvalue": np.array([[2, -4], [6, 8]], dtype=np.int8),
+        "scale": np.array([[0.5, 1.0]], dtype=np.float32),
+    }
+    processed = checkpoint_util._process_quantized_param(
+        same_ckpt,
+        same_schema_template,
+        ("kernel",),
+        use_checkpoint_sharding=False,
+    )
+    self.assertEqual(processed.dequant_dtype, expected_dequant_dtype)
+    self.assertEqual(processed.dtype, expected_dtype)
+    self.assertEqual(processed.scale.dtype, jnp.float32)
+    np.testing.assert_array_equal(
+        np.asarray(processed.qvalue),
+        np.array([[2, -4], [6, 8]], dtype=np.int8),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(processed.scale),
+        np.array([[0.5, 1.0]], dtype=np.float32),
+    )
+
+    req_ckpt = {
+        "qvalue": np.array([[2, -4], [6, 8], [-2, 4], [0, -8]], dtype=np.int8),
+        "scale": np.ones((4, 2), dtype=np.float32),
+    }
+    requantized = checkpoint_util._requantize_quantized_param(
+        req_ckpt,
+        req_template,
+        ("kernel",),
+        use_checkpoint_sharding=False,
+    )
+    self.assertEqual(requantized.dequant_dtype, expected_dequant_dtype)
+    self.assertEqual(requantized.dtype, expected_dtype)
+    self.assertEqual(requantized.scale.dtype, jnp.float32)
+    self.assertEqual(requantized.qvalue.dtype, jnp.int4)
+
+  def test_process_prequantized_params_nnx_preserves_dequant_dtype(self):
+    q_rules = [
+        qconfig.QuantizationRule(
+            module_path=".*", weight_qtype=jnp.int8, tile_size=4
+        ),
+    ]
+    model_input = jnp.ones((10, 12))
+    abs_ptq_linear, _, reference_params = _build_linear_reference(
+        q_rules, model_input
+    )
+    abs_ptq_linear.kernel = dataclasses.replace(
+        abs_ptq_linear.kernel,
+        array=dataclasses.replace(
+            abs_ptq_linear.kernel.array, dequant_dtype=jnp.bfloat16
+        ),
+    )
+
+    processed_params = checkpoint_util.process_prequantized_params(
+        _to_orbax_payload(reference_params), abs_ptq_linear
+    )
+    nnx.update(abs_ptq_linear, processed_params)
+
+    self.assertEqual(
+        abs_ptq_linear.kernel.array.dequant_dtype, jnp.dtype(jnp.bfloat16)
+    )
+    self.assertEqual(abs_ptq_linear.kernel.array.scale.dtype, jnp.float32)
+    self.assertEqual(abs_ptq_linear.kernel.array.dtype, jnp.bfloat16)
+
 
 class PrequantizedQtTest(parameterized.TestCase):
 
@@ -1632,6 +1751,28 @@ class PrequantizedLinenTest(parameterized.TestCase):
       checkpoint_util.process_prequantized_params(
           orbax_payload, {"params": abs_ptq_params}
       )
+
+  def test_process_prequantized_params_linen_preserves_dequant_dtype(self):
+    q_rules = [qconfig.QuantizationRule(weight_qtype=jnp.int8, tile_size=4)]
+    model_input = jnp.ones((10, 12))
+    _, abs_ptq_params, _, reference_params = _build_linen_reference(
+        nn.Dense(features=6), q_rules, model_input
+    )
+    abs_ptq_params["kernel"] = dataclasses.replace(
+        abs_ptq_params["kernel"],
+        array=dataclasses.replace(
+            abs_ptq_params["kernel"].array, dequant_dtype=jnp.bfloat16
+        ),
+    )
+
+    processed_params = checkpoint_util.process_prequantized_params(
+        _to_orbax_payload(reference_params), abs_ptq_params
+    )
+
+    kernel_array = processed_params["kernel"].array
+    self.assertEqual(kernel_array.dequant_dtype, jnp.dtype(jnp.bfloat16))
+    self.assertEqual(kernel_array.scale.dtype, jnp.float32)
+    self.assertEqual(kernel_array.dtype, jnp.bfloat16)
 
 
 class RestoreQuantizationRulesTest(parameterized.TestCase):
