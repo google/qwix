@@ -196,6 +196,9 @@ def convert_to(
         qtype = jnp.int8
       else:
         raise ValueError(f'Unsupported integer dtype: {qtype}')
+      if noise_fn is not None:
+        # Stochastic rounding is done in fp32 to avoid bias from bf16.
+        x = x.astype(jnp.float32) + noise_fn(x.shape)
       return jnp.round(x).clip(qmin, qmax).astype(qtype)
     case 'mxfp8' | 'mxfp8_16':
       qtype = jnp.float8_e4m3fn
