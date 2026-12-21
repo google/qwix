@@ -255,6 +255,7 @@ class BoxedParamProvider(qconfig.QuantizationProvider):
         rhs,
         precision=precision,
         preferred_element_type=preferred_element_type,
+        out_sharding=out_sharding,
     )
 
   def conv_general_dilated(

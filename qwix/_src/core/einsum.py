@@ -14,7 +14,7 @@
 """Quantized einsum with subchannel support."""
 # pylint: disable=line-too-long
 
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, cast
 
 import jax
 from jax import numpy as jnp
@@ -22,6 +22,8 @@ import opt_einsum
 from qwix._src.core import dot_general
 from qwix._src.core import einsum_info
 from qwix._src.core import qarray
+
+_OutSharding = jax.sharding.NamedSharding | jax.sharding.PartitionSpec
 
 
 def get_how_to_quantize(
@@ -81,16 +83,60 @@ def get_how_to_quantize(
   )
 
 
+def _inverse_permute_sharding(
+    out_sharding: _OutSharding,
+    output_perm: tuple[int, ...],
+) -> _OutSharding:
+  """Returns the sharding of dot_general's output before it is transposed.
+
+  Axis `output_perm[i]` of the dot_general output becomes axis `i` of the einsum
+  output, so it takes the partition of axis `i`. This mirrors JAX's
+  `_get_inverse_sharding` in `jnp.einsum`.
+
+  Args:
+    out_sharding: The einsum's out_sharding, a NamedSharding or PartitionSpec.
+    output_perm: The transpose from dot_general's output to the einsum output.
+
+  Returns:
+    The out_sharding to pass to dot_general, of the same type as out_sharding.
+  """
+  spec = (
+      out_sharding.spec
+      if isinstance(out_sharding, jax.sharding.NamedSharding)
+      else out_sharding
+  )
+  if len(spec) > len(output_perm):
+    raise ValueError(
+        f'out_sharding {spec} exceeds einsum output rank {len(output_perm)}.'
+    )
+  # Read partitions directly: iterating a reduced or unreduced spec raises.
+  partitions = spec.partitions + (None,) * (len(output_perm) - len(spec))
+  inverse = [None] * len(output_perm)
+  for out_axis, dot_axis in enumerate(output_perm):
+    inverse[dot_axis] = partitions[out_axis]
+  spec = spec.update(partitions=tuple(inverse))
+  if isinstance(out_sharding, jax.sharding.NamedSharding):
+    return out_sharding.update(spec=spec)
+  return spec
+
+
 def _perform_binary_einsum(
     lhs: qarray.MaybeQArray,
     rhs: qarray.MaybeQArray,
     einsum_str: str,
     dot_general_func: Callable[..., jax.Array],
     preferred_element_type: jax.typing.DTypeLike | None,
+    out_sharding: _OutSharding | None = None,
     **kwargs: Any,
 ) -> jax.Array:
   """Performs a binary einsum using the given dot_general function."""
   info = einsum_info.EinsumInfo.parse(einsum_str)
+  output_perm = info.output_perm
+  if out_sharding is not None:
+    if output_perm is not None:
+      # out_sharding is for the einsum output, which is transposed below.
+      out_sharding = _inverse_permute_sharding(out_sharding, output_perm)
+    kwargs['out_sharding'] = out_sharding
   output = dot_general_func(
       lhs,
       rhs,
@@ -98,14 +144,15 @@ def _perform_binary_einsum(
       preferred_element_type=preferred_element_type,
       **kwargs,
   )
-  if info.output_perm is not None:
-    output = output.transpose(info.output_perm)
+  if output_perm is not None:
+    output = output.transpose(output_perm)
   return output
 
 
 def einsum(
     *args,
     _qwix_dot_general=dot_general.dot_general,
+    out_sharding: _OutSharding | None = None,
     preferred_element_type: jax.typing.DTypeLike | None = None,
     **kwargs,
 ) -> jax.Array:
@@ -118,11 +165,15 @@ def einsum(
   Args:
     *args: Arguments to einsum.
     _qwix_dot_general: The dot_general function to use.
+    out_sharding: Optional output sharding for two-operand einsums.
     preferred_element_type: The preferred element type for jax.lax.dot_general.
     **kwargs: Keyword arguments to einsum.
 
   Returns:
     The result of the einsum, a floating-point jax.Array.
+
+  Raises:
+    NotImplementedError: If out_sharding is set for a nonbinary einsum.
   """
   # preferred_element_type has to be set for jnp.einsum so that it won't infer
   # the type from qvalue x qvalue.
@@ -135,6 +186,11 @@ def einsum(
   # args: ("ij,jk->ik", qarray, qarray)
   # input_subs: "ij,jk",  output_subs: "ik", operands: [qarray, qarray]
   input_subs, output_subs, operands = opt_einsum.parser.parse_einsum_input(args)
+  if out_sharding is not None and len(operands) != 2:
+    raise NotImplementedError(
+        'einsum only supports out_sharding with exactly two operands;'
+        f' got {len(operands)}.'
+    )
   input_subs_list = input_subs.split(',')
   assert len(input_subs_list) == len(operands)
   operands = einsum_info.broadcast_operands(operands, input_subs_list)
@@ -148,9 +204,10 @@ def einsum(
       f'{input_subs}->{output_subs}',
       *sanitized_shapes,
       shapes=True,
-      einsum_call=True,  # This is necessary for opt_einsum to return the contraction list.
+      einsum_call=True,
   )
-  for contraction in contractions:  # pytype: disable=attribute-error # pyrefly: ignore
+  # With einsum_call=True, contract_path returns a list instead of PathInfo.
+  for contraction in cast(list[tuple[Any, ...]], contractions):
     # operand_indices: (0, 1), einsum_str: "ij,jk->ik"
     operand_indices, _, einsum_str = contraction[:3]
     if len(operand_indices) == 1:
@@ -175,6 +232,7 @@ def einsum(
           einsum_str,
           _qwix_dot_general,
           preferred_element_type=preferred_element_type,
+          out_sharding=out_sharding,
           **kwargs,
       )
       operands.append(res)

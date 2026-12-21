@@ -270,6 +270,123 @@ class EinsumTest(parameterized.TestCase):
     rel_mae = jnp.abs(fp_res - q_res).mean() / jnp.abs(fp_res).mean()
     self.assertLessEqual(rel_mae, expected_rel_mae)
 
+  @parameterized.named_parameters(
+      # opt_einsum swaps the operands, so dot_general already returns 'ca'.
+      dict(
+          testcase_name='no_transpose',
+          einsum_str='ab,bc->ca',
+          lhs_shape=(4, 8),
+          rhs_shape=(8, 4),
+          out_spec=('x', None),
+      ),
+      dict(
+          testcase_name='2d',
+          einsum_str='ab,bc->ac',
+          lhs_shape=(4, 8),
+          rhs_shape=(8, 4),
+          out_spec=('x', None),
+      ),
+      dict(
+          testcase_name='batch_axis',
+          einsum_str='abc,bcd->acd',
+          lhs_shape=(4, 8, 2),
+          rhs_shape=(8, 2, 4),
+          out_spec=('x', None, None),
+      ),
+      dict(
+          testcase_name='named_sharding',
+          einsum_str='ab,bc->ac',
+          lhs_shape=(4, 8),
+          rhs_shape=(8, 4),
+          out_spec=(None, 'x'),
+          named=True,
+      ),
+      dict(
+          testcase_name='short_partition_spec',
+          einsum_str='abc,bcd->acd',
+          lhs_shape=(4, 8, 2),
+          rhs_shape=(8, 2, 4),
+          out_spec=('x',),
+          expected_spec=('x', None, None),
+      ),
+  )
+  def test_explicit_out_sharding(
+      self,
+      einsum_str,
+      lhs_shape,
+      rhs_shape,
+      out_spec,
+      named=False,
+      expected_spec=None,
+  ):
+    # The spec is checked by name, so this also works with a single device.
+    num_devices = min(len(jax.devices()), 2)
+    mesh = jax.make_mesh(
+        (num_devices,),
+        ('x',),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        devices=jax.devices()[:num_devices],
+    )
+    pspec = jax.sharding.PartitionSpec
+    ndims = (len(lhs_shape), len(rhs_shape))
+
+    def quantize(array, for_lhs):
+      how = einsum.get_how_to_quantize(
+          einsum_str=einsum_str,
+          ndims=ndims,
+          for_lhs=for_lhs,
+          qtype=jnp.int8,
+          tile_size=None,
+          calibration_method='absmax',
+      )
+      return qarray.quantize(array, how)
+
+    with jax.set_mesh(mesh):
+      # Replicated inputs, so only out_sharding can shard the output.
+      lhs = jax.device_put(self._make_array(lhs_shape), pspec())
+      rhs = jax.device_put(self._make_array(rhs_shape), pspec())
+      out_sharding = pspec(*out_spec)
+      if named:
+        out_sharding = jax.sharding.NamedSharding(mesh, out_sharding)
+      res = einsum.einsum(
+          einsum_str,
+          quantize(lhs, for_lhs=True),
+          quantize(rhs, for_lhs=False),
+          out_sharding=out_sharding,
+      )
+      if expected_spec is None:
+        expected_spec = out_spec
+      self.assertEqual(res.sharding.spec, pspec(*expected_spec))
+
+  @parameterized.named_parameters(
+      ('unary', 'ab->ba', 1),
+      ('three_operands', 'ab,bc,cd->ad', 3),
+  )
+  def test_nonbinary_out_sharding(self, equation, operand_count):
+    operands = (jnp.ones((2, 2)),) * operand_count
+    with self.assertRaisesRegex(NotImplementedError, 'out_sharding'):
+      einsum.einsum(
+          equation, *operands, out_sharding=jax.sharding.PartitionSpec()
+      )
+
+    result = einsum.einsum(equation, *operands, out_sharding=None)
+    self.assertTrue(jnp.array_equal(result, jnp.einsum(equation, *operands)))
+
+  @parameterized.parameters('reduced', 'unreduced')
+  def test_transpose_preserves_reduction_metadata(self, kind):
+    pspec = jax.sharding.PartitionSpec
+    metadata = {kind: {'y'}}
+    spec = pspec('x', None, **metadata)
+    self.assertEqual(
+        einsum._inverse_permute_sharding(spec, (1, 0)),
+        pspec(None, 'x', **metadata),
+    )
+
+  def test_transpose_rejects_oversized_spec(self):
+    spec = jax.sharding.PartitionSpec(None, None, 'x')
+    with self.assertRaisesRegex(ValueError, 'exceeds einsum output rank 2'):
+      einsum._inverse_permute_sharding(spec, (1, 0))
+
   def test_fake_quantization(self):
     # This test case shows that, any changes, including switch jnp.float32
     # to jnp.bfloat16, or change einsum precision from HIGHEST to DEFAULT,

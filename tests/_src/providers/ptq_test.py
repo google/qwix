@@ -447,6 +447,48 @@ class PtqTest(parameterized.TestCase):
         nnx.to_pure_dict(nnx.state(ptq_einsum)),
     )
 
+  @parameterized.product(
+      # opt_einsum swaps the operands, so only 'ab,bc->ca' skips the transpose.
+      einsum_str=["ab,bc->ca", "abc,bcd->acd"],
+      use_nnx=[False, True],
+  )
+  def test_einsum_explicit_out_sharding(self, einsum_str, use_nnx):
+    mesh = jax.make_mesh(
+        (2,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        devices=jax.devices()[:2],
+    )
+    pspec = jax.sharding.PartitionSpec
+    if einsum_str == "ab,bc->ca":
+      x_shape, w_shape, out_spec = (4, 8), (8, 4), pspec("x", None)
+    else:
+      x_shape, w_shape, out_spec = (4, 8, 2), (8, 2, 4), pspec("x", None, None)
+    rule = qconfig.QuantizationRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    provider = ptq.PtqProvider([rule])
+
+    class LinenEinsum(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, out_sharding=None):
+        w = self.param("w", nn.initializers.ones, w_shape)
+        return jnp.einsum(einsum_str, x, w, out_sharding=out_sharding)
+
+    with jax.set_mesh(mesh):
+      # x is replicated, so the output is sharded only if out_sharding is
+      # passed down to the quantized einsum.
+      x = jax.device_put(jnp.ones(x_shape, dtype=jnp.float32), pspec())
+      if use_nnx:
+        fp_model = nnx.Einsum(einsum_str, w_shape, rngs=nnx.Rngs(0))
+        ptq_model = qwix_model.quantize_model(fp_model, provider, x)
+        y = ptq_model(x, out_sharding=out_spec)
+      else:
+        ptq_model = qwix_model.quantize_model(LinenEinsum(), provider)
+        y, _ = ptq_model.init_with_output(
+            jax.random.key(0), x, out_sharding=out_spec
+        )
+      self.assertEqual(y.sharding.spec, out_spec)
+
   @parameterized.parameters("absmax", "minmax")
   def test_nnx_srq(self, act_calibration_method):
     q_rules = [
