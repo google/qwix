@@ -717,6 +717,44 @@ class QtTest(parameterized.TestCase):
     out_override = qt_override.apply(variables, x)
     self.assertEqual(out_override.dtype, jnp.bfloat16)
 
+  def test_weight_sparsity_subclass_opt_in(self):
+    class _OptInQtProvider(qt.QtProvider):
+      _supports_weight_sparsity = True
+
+    class _GrandchildQtProvider(_OptInQtProvider):
+      pass
+
+    class _OptOutQtProvider(qt.QtProvider):
+      _supports_weight_sparsity = False
+
+    rule = qt.QtRule(
+        weight_qtype=jnp.float8_e4m3fn,
+        act_qtype=jnp.float8_e4m3fn,
+        weight_sparsity="1:4",
+    )
+    x = jax.random.normal(jax.random.key(0), (2, 8), jnp.float32) + 1.0
+    w = jax.random.normal(jax.random.key(1), (8, 4), jnp.float32) + 2.0
+    dense = nn.Dense(features=4, use_bias=False)
+    opt_in_mod = qwix_model.quantize_model(dense, _OptInQtProvider([rule]))
+    base_mod = qwix_model.quantize_model(dense, qt.QtProvider([rule]))
+    self.assertTrue(
+        jnp.array_equal(
+            jax.jit(
+                lambda p, xi: opt_in_mod.apply({"params": {"kernel": p}}, xi)
+            )(w, x),
+            jax.jit(
+                lambda p, xi: base_mod.apply({"params": {"kernel": p}}, xi)
+            )(w, x),
+        )
+    )
+    for cls in (_GrandchildQtProvider, _OptOutQtProvider):
+      with self.subTest(cls=cls.__name__):
+        with self.assertRaisesRegex(
+            NotImplementedError,
+            f"{cls.__name__} does not support weight_sparsity",
+        ):
+          cls([rule])
+
   @parameterized.product(
       feature_group_count=[2, 4],
       bwd_qtype=[None, jnp.int8],
@@ -789,15 +827,340 @@ class QtTest(parameterized.TestCase):
         0.05,
     )
 
-  def test_weight_sparsity_not_implemented(self):
-    rule = qconfig.QuantizationRule(
+  def _assert_linen_sparsity_parity(
+      self, mod, sparse_rule, ref_mod, inp, kern, cotangent, spec, axis
+  ):
+    n, m = (int(v) for v in spec.split(":"))
+    qt_sp = qwix_model.quantize_model(mod, qt.QtProvider([sparse_rule]))
+
+    def run_pair(x_in, k_in, ct):
+      mask = sparsity.get_sparsity_mask(k_in, n, m, axis=axis)
+      w_masked = jnp.where(mask, k_in, jnp.zeros_like(k_in))
+
+      def loss(m_mod, xi, ki):
+        out = m_mod.apply({"params": {"kernel": ki}}, xi)
+        return jnp.sum(out * ct), out
+
+      (_, out_sp), (dx_sp, dw_sp) = jax.value_and_grad(
+          lambda xi, ki: loss(qt_sp, xi, ki),
+          argnums=(0, 1),
+          has_aux=True,
+      )(x_in, k_in)
+      (_, out_ref), (dx_ref, dw_ref) = jax.value_and_grad(
+          lambda xi, ki: loss(ref_mod, xi, ki),
+          argnums=(0, 1),
+          has_aux=True,
+      )(x_in, w_masked)
+      return mask, out_sp, out_ref, dx_sp, dx_ref, dw_sp, dw_ref
+
+    mask, out_sp, out_ref, dx_sp, dx_ref, dw_sp, dw_ref = jax.jit(run_pair)(
+        inp, kern, cotangent
+    )
+    self.assertTrue(jnp.array_equal(out_sp, out_ref))
+    self.assertTrue(jnp.array_equal(dx_sp, dx_ref))
+    self.assertTrue(jnp.any(dw_sp[mask] != 0.0))
+    self.assertTrue(jnp.array_equal(dw_sp, jnp.where(mask, dw_ref, 0.0)))
+    return out_sp, dw_sp
+
+  @parameterized.product(
+      spec=("1:4", "2:4"),
+      bwd_qtype=(None, jnp.float8_e4m3fn),
+  )
+  def test_weight_sparsity_fwd_and_bwd(self, spec, bwd_qtype):
+    sparse_rule = qt.QtRule(
         weight_qtype=jnp.float8_e4m3fn,
+        act_qtype=jnp.float8_e4m3fn,
+        bwd_qtype=bwd_qtype,
+        weight_sparsity=spec,
+    )
+    dense_rule = qt.QtRule(
+        weight_qtype=jnp.float8_e4m3fn,
+        act_qtype=jnp.float8_e4m3fn,
+        bwd_qtype=bwd_qtype,
+    )
+    x = jax.random.normal(jax.random.key(0), (3, 16), jnp.float32) + 1.0
+    w_in_out = jax.random.normal(jax.random.key(1), (16, 8), jnp.float32) + 2.0
+    dout = jax.random.normal(jax.random.key(3), (3, 8), jnp.float32)
+    dense = nn.Dense(features=8, use_bias=False)
+    ref_mod = qwix_model.quantize_model(dense, qt.QtProvider([dense_rule]))
+    self._assert_linen_sparsity_parity(
+        dense, sparse_rule, ref_mod, x, w_in_out, dout, spec, axis=0
+    )
+
+  def test_weight_sparsity_linen_layouts(self):
+    sparse_rule = qt.QtRule(
+        weight_qtype=jnp.float8_e4m3fn,
+        act_qtype=jnp.float8_e4m3fn,
+        bwd_qtype=jnp.float8_e4m3fn,
         weight_sparsity="1:4",
     )
+    dense_rule = qt.QtRule(
+        weight_qtype=jnp.float8_e4m3fn,
+        act_qtype=jnp.float8_e4m3fn,
+        bwd_qtype=jnp.float8_e4m3fn,
+    )
+    x = jax.random.normal(jax.random.key(0), (3, 16), jnp.float32) + 1.0
+    w_in_out = jax.random.normal(jax.random.key(1), (16, 8), jnp.float32) + 2.0
+    w_out_in = jax.random.normal(jax.random.key(2), (8, 16), jnp.float32) + 2.0
+    dout = jax.random.normal(jax.random.key(3), (3, 8), jnp.float32)
+    x_4d = jax.random.normal(jax.random.key(4), (2, 3, 4, 8), jnp.float32) + 1.0
+    w_3d = jax.random.normal(jax.random.key(5), (4, 8, 6), jnp.float32) + 2.0
+    dout_3d = jax.random.normal(jax.random.key(6), (2, 3, 6), jnp.float32)
+
+    class TransposedDot(nn.Module):
+
+      @nn.compact
+      def __call__(self, inp):
+        w = self.param("kernel", nn.initializers.ones, (8, 16))
+        return jax.lax.dot_general(inp, w, (((1,), (1,)), ((), ())))
+
+    class LhsDot(nn.Module):
+
+      @nn.compact
+      def __call__(self, inp):
+        w = self.param("kernel", nn.initializers.ones, (16, 8))
+        return jax.lax.dot_general(w, inp, (((0,), (1,)), ((), ())))
+
+    class FlippedEinsum(nn.Module):
+
+      @nn.compact
+      def __call__(self, inp):
+        w = self.param("kernel", nn.initializers.ones, (16, 8))
+        return jnp.einsum("jk,ij->ki", w, inp)
+
+    class MultiAxisEinsum(nn.Module):
+
+      @nn.compact
+      def __call__(self, inp):
+        w = self.param("kernel", nn.initializers.ones, (4, 8, 6))
+        return jnp.einsum("btnh,nhd->btd", inp, w)
+
+    cases = (
+        ("transposed_dot", TransposedDot(), x, w_out_in, dout, 1),
+        ("lhs_dot", LhsDot(), x, w_in_out, dout.T, 0),
+        ("flipped_einsum", FlippedEinsum(), x, w_in_out, dout.T, 0),
+        ("multi_axis_einsum", MultiAxisEinsum(), x_4d, w_3d, dout_3d, 1),
+    )
+    for name, mod, inp, w, ct, axis in cases:
+      with self.subTest(layout=name):
+        ref_mod = qwix_model.quantize_model(mod, qt.QtProvider([dense_rule]))
+        self._assert_linen_sparsity_parity(
+            mod, sparse_rule, ref_mod, inp, w, ct, "1:4", axis=axis
+        )
+
+  def test_weight_sparsity_nnx(self):
+    sparse_rule = qt.QtRule(
+        weight_qtype=jnp.float8_e4m3fn,
+        act_qtype=jnp.float8_e4m3fn,
+        bwd_qtype=jnp.float8_e4m3fn,
+        weight_sparsity="1:4",
+    )
+    dense_rule = qt.QtRule(
+        weight_qtype=jnp.float8_e4m3fn,
+        act_qtype=jnp.float8_e4m3fn,
+        bwd_qtype=jnp.float8_e4m3fn,
+    )
+    x = jax.random.normal(jax.random.key(0), (3, 16), jnp.float32) + 1.0
+    w_in_out = jax.random.normal(jax.random.key(1), (16, 8), jnp.float32) + 2.0
+    dout = jax.random.normal(jax.random.key(3), (3, 8), jnp.float32)
+    x_4d = jax.random.normal(jax.random.key(4), (2, 3, 4, 8), jnp.float32) + 1.0
+    w_3d = jax.random.normal(jax.random.key(5), (4, 8, 6), jnp.float32) + 2.0
+    dout_3d = jax.random.normal(jax.random.key(6), (2, 3, 6), jnp.float32)
+
+    def assert_nnx_parity(make_mod, inp, w, cotangent, axis):
+      mask = sparsity.get_sparsity_mask(w, 1, 4, axis=axis)
+      w_masked = jnp.where(mask, w, jnp.zeros_like(w))
+      mod_sp = make_mod()
+      mod_sp.kernel.value = w
+      mod_ref = make_mod()
+      mod_ref.kernel.value = w_masked
+      qt_sp = qwix_model.quantize_model(
+          mod_sp, qt.QtProvider([sparse_rule]), inp
+      )
+      qt_ref = qwix_model.quantize_model(
+          mod_ref, qt.QtProvider([dense_rule]), inp
+      )
+      # Dense master weights remain unmasked.
+      self.assertTrue(jnp.array_equal(qt_sp.kernel.value, w))
+
+      def nnx_loss(mod, x_in):
+        out = mod(x_in)
+        return jnp.sum(out * cotangent), out
+
+      (_, out_sp), grads_sp = nnx.jit(
+          nnx.value_and_grad(nnx_loss, argnums=(0, 1), has_aux=True)
+      )(qt_sp, inp)
+      (_, out_ref), grads_ref = nnx.jit(
+          nnx.value_and_grad(nnx_loss, argnums=(0, 1), has_aux=True)
+      )(qt_ref, inp)
+      self.assertTrue(jnp.array_equal(out_sp, out_ref))
+      self.assertTrue(jnp.array_equal(grads_sp[1], grads_ref[1]))
+      self.assertTrue(jnp.any(grads_sp[0].kernel[...][mask] != 0.0))
+      self.assertTrue(
+          jnp.array_equal(
+              grads_sp[0].kernel[...],
+              jnp.where(mask, grads_ref[0].kernel[...], 0.0),
+          )
+      )
+
+    with self.subTest(layer="nnx.Linear"):
+      assert_nnx_parity(
+          lambda: nnx.Linear(16, 8, use_bias=False, rngs=nnx.Rngs(0)),
+          x,
+          w_in_out,
+          dout,
+          axis=0,
+      )
+    with self.subTest(layer="nnx.Einsum"):
+      assert_nnx_parity(
+          lambda: nnx.Einsum(
+              "btnh,nhd->btd", (4, 8, 6), bias_shape=None, rngs=nnx.Rngs(0)
+          ),
+          x_4d,
+          w_3d,
+          dout_3d,
+          axis=1,
+      )
+
+  def test_weight_sparsity_activation_only_dot_unmasked(self):
+    class AttnScoreMod(nn.Module):
+
+      @nn.compact
+      def __call__(self, q, k):
+        w = self.param("w", nn.initializers.ones, (16, 8))
+        proj = jax.lax.dot_general(q, w, (((1,), (0,)), ((), ())))
+        scores_dg = jax.lax.dot_general(q, k, (((1,), (1,)), ((), ())))
+        scores_ein = jnp.einsum("bi,ji->bj", q, k)
+        return proj, scores_dg, scores_ein
+
+    q = jax.random.normal(jax.random.key(0), (3, 16), jnp.float32) + 1.0
+    k = jax.random.normal(jax.random.key(1), (5, 16), jnp.float32) + 1.0
+    w = jax.random.normal(jax.random.key(2), (16, 8), jnp.float32) + 2.0
+    sp_provider = qt.QtProvider([
+        qt.QtRule(
+            weight_qtype=jnp.float8_e4m3fn,
+            act_qtype=jnp.float8_e4m3fn,
+            weight_sparsity="1:4",
+            op_names=("dot_general", "einsum"),
+        )
+    ])
+    dense_provider = qt.QtProvider([
+        qt.QtRule(
+            weight_qtype=jnp.float8_e4m3fn,
+            act_qtype=jnp.float8_e4m3fn,
+        )
+    ])
+    sp_mod = qwix_model.quantize_model(AttnScoreMod(), sp_provider)
+    dense_mod = qwix_model.quantize_model(AttnScoreMod(), dense_provider)
+    proj_sp, dg_sp, ein_sp = jax.jit(
+        lambda p, q_in, k_in: sp_mod.apply({"params": {"w": p}}, q_in, k_in)
+    )(w, q, k)
+    proj_dense, dg_dense, ein_dense = jax.jit(
+        lambda p, q_in, k_in: dense_mod.apply({"params": {"w": p}}, q_in, k_in)
+    )(w, q, k)
+    self.assertFalse(jnp.array_equal(proj_sp, proj_dense))
+    self.assertTrue(jnp.array_equal(dg_sp, dg_dense))
+    self.assertTrue(jnp.array_equal(ein_sp, ein_dense))
+
+  def test_weight_sparsity_errors_and_subclasses(self):
+    # QtProvider subclass rejects weight_sparsity but allows None.
+    class _SubQtProvider(qt.QtProvider):
+      pass
+
+    sub_provider = _SubQtProvider([qt.QtRule(weight_qtype=jnp.float8_e4m3fn)])
+    self.assertLen(sub_provider._rules, 1)
+    self.assertIsNone(sub_provider._rules[0].weight_sparsity)
     with self.assertRaisesRegex(
-        NotImplementedError, "QtProvider does not support weight_sparsity"
+        NotImplementedError, "_SubQtProvider does not support weight_sparsity"
     ):
-      qt.QtProvider([rule])
+      _SubQtProvider(
+          [qt.QtRule(weight_qtype=jnp.float8_e4m3fn, weight_sparsity="1:4")]
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "QtProvider requires weight_qtype"
+    ):
+      qt.QtProvider([qt.QtRule(weight_sparsity="1:4")])
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "QtProvider does not support weight_sparsity_prune"
+    ):
+      qt.QtProvider([
+          qt.QtRule(
+              weight_qtype=jnp.float8_e4m3fn,
+              weight_sparsity="1:4",
+              weight_sparsity_prune=True,
+          )
+      ])
+
+    with self.assertRaisesRegex(
+        ValueError, r"Cannot set both weight_sparsity.*sparsity_rule"
+    ):
+      qt.QtProvider([
+          qt.QtRule(
+              weight_qtype=jnp.float8_e4m3fn,
+              weight_sparsity="1:4",
+              additional_qt_config={
+                  "sparsity_rule": sparsity.SparsityRule(
+                      weight_sparsity_n=2, weight_sparsity_m=4
+                  )
+              },
+          )
+      ])
+
+    # Base QuantizationRule converts to QtRule without dropping weight_sparsity.
+    base_provider = qt.QtProvider([
+        qconfig.QuantizationRule(
+            weight_qtype=jnp.float8_e4m3fn,
+            act_qtype=jnp.float8_e4m3fn,
+            weight_sparsity="1:4",
+        )
+    ])
+    qt_provider = qt.QtProvider([
+        qt.QtRule(
+            weight_qtype=jnp.float8_e4m3fn,
+            act_qtype=jnp.float8_e4m3fn,
+            weight_sparsity="1:4",
+        )
+    ])
+    x_base = jax.random.normal(jax.random.key(0), (2, 8), jnp.float32) + 1.0
+    w_base = jax.random.normal(jax.random.key(1), (8, 4), jnp.float32) + 2.0
+    dense_base = nn.Dense(features=4, use_bias=False)
+    mod_from_base = qwix_model.quantize_model(dense_base, base_provider)
+    mod_from_qt = qwix_model.quantize_model(dense_base, qt_provider)
+    self.assertTrue(
+        jnp.array_equal(
+            jax.jit(
+                lambda w, x: mod_from_base.apply({"params": {"kernel": w}}, x)
+            )(w_base, x_base),
+            jax.jit(
+                lambda w, x: mod_from_qt.apply({"params": {"kernel": w}}, x)
+            )(w_base, x_base),
+        )
+    )
+
+    with self.assertRaisesRegex(ValueError, "0 < n < m <= 4"):
+      qt.QtProvider(
+          [
+              qt.QtRule(
+                  weight_qtype=jnp.float8_e4m3fn,
+                  weight_sparsity="1:5",
+              )
+          ]
+      )
+
+    sp_provider = qt.QtProvider(
+        [qt.QtRule(weight_qtype=jnp.float8_e4m3fn, weight_sparsity="1:4")]
+    )
+    for op, err_re in (
+        ("conv_general_dilated", "conv_general_dilated does not support"),
+        ("ragged_dot", "ragged_dot does not support"),
+    ):
+      with self.subTest(op=op):
+        x_op = jnp.ones(_INTERCEPTED_OPS[op][2], dtype=jnp.float32)
+        mod = qwix_model.quantize_model(_OpModule(op), sp_provider)
+        with self.assertRaisesRegex(NotImplementedError, err_re):
+          mod.init(jax.random.key(0), x_op)
 
 
 if __name__ == "__main__":
