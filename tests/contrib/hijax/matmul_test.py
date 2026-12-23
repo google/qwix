@@ -174,12 +174,8 @@ class MatmulTest(parameterized.TestCase):
     hijax_dlhs, hijax_drhs = vjp_fn(g)
 
     # Compute true backward pass
-    true_dlhs = jnp.matmul(g, y.T, **config.dlhs_config.kwargs).astype(
-        jnp.float32
-    )
-    true_drhs = jnp.matmul(x.T, g, **config.drhs_config.kwargs).astype(
-        jnp.float32
-    )
+    true_dlhs = jnp.matmul(g, y.T).astype(jnp.float32)
+    true_drhs = jnp.matmul(x.T, g).astype(jnp.float32)
 
     # Compare dlhs and drhs to true values
     self.assertTrue(jnp.allclose(hijax_dlhs, true_dlhs))

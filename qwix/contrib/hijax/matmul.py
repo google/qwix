@@ -142,7 +142,10 @@ class Matmul(hjx.HiPrim):
 
   Attributes:
     in_avals: The input avals of the HiQArrays.
-    out_aval: The output aval of the HiQArray.
+    out_aval: The output aval of the HiQArray, inferred from the inputs'
+      `array_ty` (dequantized) dtypes; `preferred_element_type` in
+      `config.fwd_config.kwargs` is ignored because it applies to the quantized
+      contraction rather than the dequantized output.
     params: The parameters of the matmul operation.
     config: The MatmulFwdBwdConfig to use for the matmul operation.
     _which_op: The current op mode of the matmul operation.
@@ -157,11 +160,16 @@ class Matmul(hjx.HiPrim):
     self.in_avals = in_avals
 
     # compute out_aval
+    eval_kwargs = {
+        k: v
+        for k, v in config.fwd_config.kwargs.items()
+        if k != "preferred_element_type"
+    }
     out_sds = jax.eval_shape(
         jnp.matmul,
         in_avals[0].array_ty,
         in_avals[1].array_ty,
-        **config.fwd_config.kwargs,
+        **eval_kwargs,
     )
     self.out_aval = jax._src.core._sds_aval_mapping(out_sds)
     self.params = dict(config=config)
