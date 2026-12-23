@@ -1234,6 +1234,70 @@ class DotGeneralQtTest(parameterized.TestCase):
     )
     self.assertEqual(out_bf16.dtype, jnp.bfloat16)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='e8m0',
+          scale_dtype=jnp.float8_e8m0fnu,
+          scale_val=0.5,
+          expected_dlhs=1.5,
+          expected_drhs=1.0,
+      ),
+      dict(
+          testcase_name='e4m3',
+          scale_dtype=jnp.float8_e4m3fn,
+          scale_val=1.5,
+          expected_dlhs=4.5,
+          expected_drhs=3.0,
+      ),
+  )
+  def test_bwd_narrow_scale_dtype(
+      self, scale_dtype, scale_val, expected_dlhs, expected_drhs
+  ):
+    dnums = (((1,), (0,)), ((), ()))
+    lhs = qarray.QArray(
+        qvalue=jnp.ones((2, 4), jnp.int8),
+        scale=jnp.full((2, 1), scale_val, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    rhs = qarray.QArray(
+        qvalue=jnp.ones((4, 3), jnp.int8),
+        scale=jnp.full((1, 3), scale_val, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    config = dot_general_qt.DotGeneralQtConfig(
+        lhs_qtype='int8',
+        rhs_qtype='int8',
+        dlhs_grad_qtype='int8',
+        drhs_grad_qtype='int8',
+    )
+    residuals = dot_general_qt.DotGeneralQtResiduals(
+        lhs_in=None,
+        rhs_in=None,
+        lhs=lhs,
+        rhs=rhs,
+        lhs_calibration=None,
+        rhs_calibration=None,
+        dimension_numbers=dnums,
+        config=config,
+    )
+    dlhs, drhs = dot_general_qt.dot_general_qt_bwd(
+        residuals, jnp.ones((2, 3), jnp.bfloat16)
+    )
+    self.assertEqual(dlhs.dtype, jnp.bfloat16)
+    self.assertEqual(drhs.dtype, jnp.bfloat16)
+    self.assertTrue(
+        jnp.allclose(
+            dlhs, jnp.full((2, 4), expected_dlhs, jnp.bfloat16), rtol=1e-2
+        )
+    )
+    self.assertTrue(
+        jnp.allclose(
+            drhs, jnp.full((4, 3), expected_drhs, jnp.bfloat16), rtol=1e-2
+        )
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

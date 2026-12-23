@@ -569,7 +569,10 @@ def dot_general_qt_bwd(
         # zero_point or a qtype like nf4), dot_general dequantizes y.
         (g_ca, y_ca), (g_ba, y_ba) = bwd_dnums
         g = dot_general.fold_scale_into(
-            g, y.scale, (*g_ca, *g_ba), (*y_ca, *y_ba)
+            g,
+            qarray.cast_scale_for_compute(y),
+            (*g_ca, *g_ba),
+            (*y_ca, *y_ba),
         )
         y = y.qvalue
 

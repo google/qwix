@@ -469,6 +469,80 @@ class ConvGeneralQtTest(parameterized.TestCase):
       )
       self.assertEqual(jax.typeof(out).sharding.spec, pspec(*out_spec))
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='e8m0',
+          scale_dtype=jnp.float8_e8m0fnu,
+          lhs_scale_val=0.5,
+          rhs_scale_val=2.0,
+          dequant_dtype=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='e4m3',
+          scale_dtype=jnp.float8_e4m3fn,
+          lhs_scale_val=0.375,
+          rhs_scale_val=1.5,
+          dequant_dtype=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name='e8m0_f16',
+          scale_dtype=jnp.float8_e8m0fnu,
+          lhs_scale_val=0.5,
+          rhs_scale_val=2.0,
+          dequant_dtype=jnp.float16,
+      ),
+  )
+  def test_bwd_narrow_scale_dtype(
+      self, scale_dtype, lhs_scale_val, rhs_scale_val, dequant_dtype
+  ):
+    lhs = qarray.QArray(
+        qvalue=jnp.ones((1, 2, 2, 2), jnp.int8),
+        scale=jnp.full((1, 1, 1, 1), lhs_scale_val, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=dequant_dtype,
+    )
+    rhs = qarray.QArray(
+        qvalue=jnp.ones((2, 2, 2, 1), jnp.int8),
+        scale=jnp.full((1, 1, 1, 1), rhs_scale_val, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=dequant_dtype,
+    )
+    config = conv_general_qt.ConvGeneralQtConfig(
+        lhs_qtype='int8',
+        rhs_qtype='int8',
+        dlhs_grad_qtype='int8',
+        drhs_grad_qtype='int8',
+    )
+    dlhs, drhs = conv_general_qt.conv_general_qt_bwd(
+        config,
+        (1, 1),
+        'VALID',
+        None,
+        None,
+        ('NHWC', 'HWIO', 'NHWC'),
+        1,
+        1,
+        None,
+        (lhs, rhs),
+        jnp.ones((1, 1, 1, 1), dequant_dtype),
+    )
+    self.assertEqual(dlhs.dtype, dequant_dtype)
+    self.assertEqual(drhs.dtype, dequant_dtype)
+    self.assertTrue(
+        jnp.allclose(
+            dlhs,
+            jnp.full((1, 2, 2, 2), rhs_scale_val, dequant_dtype),
+            rtol=1e-2,
+        )
+    )
+    self.assertTrue(
+        jnp.allclose(
+            drhs,
+            jnp.full((2, 2, 2, 1), lhs_scale_val, dequant_dtype),
+            rtol=1e-2,
+        )
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

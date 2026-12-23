@@ -1082,6 +1082,112 @@ class DotGeneralTest(parameterized.TestCase):
         np.asarray(out), np.full((8, 12), 16.0, dtype=np.float32)
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='e8m0',
+          scale_dtype=jnp.float8_e8m0fnu,
+          lhs_scale_val=0.5,
+          rhs_scale_val=2.0,
+          expected_q_q=4.0,
+          expected_f_q=8.0,
+      ),
+      dict(
+          testcase_name='e4m3',
+          scale_dtype=jnp.float8_e4m3fn,
+          lhs_scale_val=1.5,
+          rhs_scale_val=1.5,
+          expected_q_q=9.0,
+          expected_f_q=6.0,
+      ),
+  )
+  def test_narrow_scale_dtype(
+      self,
+      scale_dtype,
+      lhs_scale_val,
+      rhs_scale_val,
+      expected_q_q,
+      expected_f_q,
+  ):
+    dnums = (([1], [0]), ([], []))
+    lhs = qarray.QArray(
+        qvalue=jnp.ones((2, 4), jnp.int8),
+        scale=jnp.full((2, 1), lhs_scale_val, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    rhs = qarray.QArray(
+        qvalue=jnp.ones((4, 3), jnp.int8),
+        scale=jnp.full((1, 3), rhs_scale_val, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    expected = jnp.full((2, 3), expected_q_q, jnp.bfloat16)
+    for out in (
+        dot_general.dot_general(lhs, rhs, dnums),
+        dot_general.loop_dot_general(lhs, rhs, dnums),
+        einsum.einsum('ik,kj->ij', lhs, rhs),
+    ):
+      self.assertEqual(out.dtype, jnp.bfloat16)
+      np.testing.assert_array_equal(out, expected)
+
+    float_lhs = jnp.ones((2, 4), jnp.bfloat16)
+    rhs_fold = qarray.QArray(
+        qvalue=jnp.ones((4, 3), jnp.int8),
+        scale=jnp.full((4, 1), rhs_scale_val, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    with mock.patch.object(
+        dot_general,
+        '_fold_scale_dot_general',
+        wraps=dot_general._fold_scale_dot_general,
+    ) as mock_fold:
+      out_fold = dot_general.dot_general(float_lhs, rhs_fold, dnums)
+    mock_fold.assert_called_once()
+    self.assertEqual(out_fold.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(out_fold, jnp.full((2, 3), expected_f_q))
+
+  @parameterized.named_parameters(
+      ('f16_narrow', jnp.float16, jnp.float8_e8m0fnu),
+      ('bf16_narrow', jnp.bfloat16, jnp.float8_e8m0fnu),
+      ('f16_f32_scale', jnp.float16, jnp.float32),
+  )
+  def test_narrow_scale_fold_f16_dispatch(self, lhs_dtype, scale_dtype):
+    dnums = (([1], [0]), ([], []))
+    lhs = jnp.ones((2, 4), lhs_dtype)
+    rhs = qarray.QArray(
+        qvalue=jnp.ones((4, 3), jnp.int8),
+        scale=jnp.full((4, 1), 0.5, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.float16,
+    )
+    self.assertIs(
+        dot_general._choose_dot_general_impl(lhs, rhs, dnums),
+        dot_general._fold_scale_dot_general,
+    )
+    np.testing.assert_array_equal(
+        dot_general.dot_general(lhs, rhs, dnums), jnp.full((2, 3), 2.0)
+    )
+
+  def test_e8m0_f16_subnormal_scale_matches_dequantize(self):
+    lhs = qarray.QArray(
+        qvalue=jnp.full((1, 1), 127, jnp.int8),
+        scale=jnp.full((1, 1), 2.0**-30, jnp.float8_e8m0fnu),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.float16,
+    )
+    rhs = qarray.QArray(
+        qvalue=jnp.ones((1, 1), jnp.int8),
+        scale=jnp.ones((1, 1), jnp.float8_e8m0fnu),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.float16,
+    )
+    out = dot_general.dot_general(lhs, rhs, (([1], [0]), ([], [])))
+    self.assertEqual(out.dtype, jnp.float16)
+    np.testing.assert_array_equal(
+        out, jnp.full((1, 1), 127 * 2.0**-30, jnp.float16)
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

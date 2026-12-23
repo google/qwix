@@ -82,7 +82,9 @@ def ragged_dot_qt_bwd(
     if isinstance(rhs, qarray.QArray):
       assert rhs.zero_point is None
       # Support channelwise only on non-group and non-contracting axes.
-      g_for_dlhs = g * rhs.scale.squeeze(axis=2)  # [M, N] * [1, N]
+      g_for_dlhs = g * qarray.cast_scale_for_compute(rhs).squeeze(
+          axis=2
+      )  # [M, N] * [1, N]
       rhs = rhs.qvalue
     g_how = qarray.HowToQuantize(
         qtype=config.dlhs_grad_qtype,
@@ -109,7 +111,7 @@ def ragged_dot_qt_bwd(
   if config.drhs_grad_qtype:
     if isinstance(lhs, qarray.QArray):
       assert lhs.zero_point is None
-      g_for_drhs = g * lhs.scale  # [M, N] * [M, 1]
+      g_for_drhs = g * qarray.cast_scale_for_compute(lhs)  # [M, N] * [M, 1]
       lhs = lhs.qvalue
     g_how = qarray.HowToQuantize(
         qtype=config.drhs_grad_qtype,
