@@ -22,6 +22,7 @@ from flax import nnx
 import jax
 from jax import numpy as jnp
 from jax import sharding as shd
+from qwix._src.core import qarray
 from qwix._src.providers import boxed_param
 from qwix._src.providers import lora
 
@@ -847,6 +848,59 @@ class LoraTest(parameterized.TestCase):
         )
         expected = base_out + delta * (alpha / rank)
         self.assertTrue(jnp.allclose(out, expected))
+
+  def test_lora_dequant_dtype_linen(self):
+    dense = nn.Dense(4, use_bias=False)
+    lora_provider = lora.LoraProvider(
+        module_path=".*",
+        rank=2,
+        alpha=1.0,
+        weight_qtype="int8",
+    )
+    lora_dense = lora.apply_lora_to_model(dense, lora_provider)
+    q_weight = qarray.QArray(
+        qvalue=jnp.ones((8, 4), dtype=jnp.int8),
+        scale=jnp.ones((1, 4), dtype=jnp.float32),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    how = qarray.HowToQuantize(qtype=jnp.int8, channelwise_axes=(1,))
+    variables = {"params": {"kernel": boxed_param.WithAux(q_weight, how)}}
+    x = jnp.ones((2, 8), dtype=jnp.bfloat16)
+    out, updated = lora_dense.apply(
+        variables,
+        x,
+        rngs={"params": jax.random.PRNGKey(0)},
+        mutable=["params"],
+    )
+    self.assertEqual(updated["params"]["kernel_lora_a"].dtype, jnp.bfloat16)
+    self.assertEqual(updated["params"]["kernel_lora_b"].dtype, jnp.bfloat16)
+    self.assertEqual(out.dtype, jnp.bfloat16)
+
+  def test_lora_dequant_dtype_nnx(self):
+    linear = nnx.Linear(8, 4, use_bias=False, rngs=nnx.Rngs(0))
+    q_weight = qarray.QArray(
+        qvalue=jnp.ones((8, 4), dtype=jnp.int8),
+        scale=jnp.ones((1, 4), dtype=jnp.float32),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    how = qarray.HowToQuantize(qtype=jnp.int8, channelwise_axes=(1,))
+    linear.kernel = boxed_param.WithAux(jax.tree.map(nnx.Param, q_weight), how)
+    lora_provider = lora.LoraProvider(
+        module_path=".*",
+        rank=2,
+        alpha=1.0,
+        weight_qtype="int8",
+    )
+    x = jnp.ones((2, 8), dtype=jnp.bfloat16)
+    lora_linear = lora.apply_lora_to_model(
+        linear, lora_provider, x, rngs=nnx.Rngs(1)
+    )
+    lora_vars = nnx.variables(lora_linear, nnx.LoRAParam)
+    self.assertEqual(lora_vars["kernel_lora_a"].value.dtype, jnp.bfloat16)
+    self.assertEqual(lora_vars["kernel_lora_b"].value.dtype, jnp.bfloat16)
+    self.assertEqual(lora_linear(x).dtype, jnp.bfloat16)
 
 
 if __name__ == "__main__":
