@@ -988,6 +988,130 @@ class QArrayTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       dict(
+          testcase_name='e8m0_bf16',
+          qvalue=[[2, -4]],
+          qvalue_dtype=jnp.int8,
+          scale=[[0.5]],
+          scale_dtype=jnp.float8_e8m0fnu,
+          zero_point=None,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[1.0, -2.0]],
+      ),
+      dict(
+          testcase_name='e8m0_f32',
+          qvalue=[[2, -4]],
+          qvalue_dtype=jnp.int8,
+          scale=[[0.5]],
+          scale_dtype=jnp.float8_e8m0fnu,
+          zero_point=None,
+          dequant_dtype=jnp.float32,
+          expected=[[1.0, -2.0]],
+      ),
+      dict(
+          testcase_name='e4m3_bf16',
+          qvalue=[[3, -2]],
+          qvalue_dtype=jnp.int8,
+          scale=[[0.375]],
+          scale_dtype=jnp.float8_e4m3fn,
+          zero_point=None,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[1.125, -0.75]],
+      ),
+      dict(
+          testcase_name='e4m3_f32',
+          qvalue=[[3, -2]],
+          qvalue_dtype=jnp.int8,
+          scale=[[0.375]],
+          scale_dtype=jnp.float8_e4m3fn,
+          zero_point=None,
+          dequant_dtype=jnp.float32,
+          expected=[[1.125, -0.75]],
+      ),
+      dict(
+          testcase_name='e8m0_asymmetric_bf16',
+          qvalue=[[3, 1]],
+          qvalue_dtype=jnp.int8,
+          scale=[[0.5]],
+          scale_dtype=jnp.float8_e8m0fnu,
+          zero_point=[[1]],
+          dequant_dtype=jnp.bfloat16,
+          expected=[[1.0, 0.0]],
+      ),
+      dict(
+          testcase_name='e8m0_fp4_bf16',
+          qvalue=[[1.5, -2.0]],
+          qvalue_dtype=jnp.float4_e2m1fn,
+          scale=[[0.5]],
+          scale_dtype=jnp.float8_e8m0fnu,
+          zero_point=None,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[0.75, -1.0]],
+      ),
+      dict(
+          testcase_name='e8m0_f16',
+          qvalue=[[2, -4]],
+          qvalue_dtype=jnp.int8,
+          scale=[[0.5]],
+          scale_dtype=jnp.float8_e8m0fnu,
+          zero_point=None,
+          dequant_dtype=jnp.float16,
+          expected=[[1.0, -2.0]],
+      ),
+      dict(
+          testcase_name='e8m0_min_normal_exponent_f32',
+          qvalue=[[1, -2]],
+          qvalue_dtype=jnp.int8,
+          scale=[[2.0**-126]],
+          scale_dtype=jnp.float8_e8m0fnu,
+          zero_point=None,
+          dequant_dtype=jnp.float32,
+          expected=[[2.0**-126, -(2.0**-125)]],
+      ),
+      dict(
+          testcase_name='e8m0_min_normal_exponent_bf16',
+          qvalue=[[2, -4]],
+          qvalue_dtype=jnp.int8,
+          scale=[[2.0**-126]],
+          scale_dtype=jnp.float8_e8m0fnu,
+          zero_point=None,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[2.0**-125, -(2.0**-124)]],
+      ),
+      dict(
+          testcase_name='e5m2_bf16',
+          qvalue=[[2, -4]],
+          qvalue_dtype=jnp.int8,
+          scale=[[0.75]],
+          scale_dtype=jnp.float8_e5m2,
+          zero_point=None,
+          dequant_dtype=jnp.bfloat16,
+          expected=[[1.5, -3.0]],
+      ),
+  )
+  def test_dequantize_pinned_with_8bit_scale(
+      self,
+      qvalue,
+      qvalue_dtype,
+      scale,
+      scale_dtype,
+      zero_point,
+      dequant_dtype,
+      expected,
+  ):
+    qa = qarray.QArray(
+        jnp.array(qvalue, qvalue_dtype),
+        jnp.array(scale, scale_dtype),
+        zero_point=(
+            None if zero_point is None else jnp.array(zero_point, qvalue_dtype)
+        ),
+        dequant_dtype=dequant_dtype,
+    )
+    dq = qarray.dequantize(qa)
+    self.assertEqual(dq.dtype, dequant_dtype)
+    self.assertTrue(jnp.array_equal(dq, jnp.array(expected, dequant_dtype)))
+
+  @parameterized.named_parameters(
+      dict(
           testcase_name='fp8_f32_scale_bf16_dequant',
           rhs_qtype=jnp.float8_e4m3fn,
           rhs_dequant_dtype=jnp.bfloat16,
@@ -1073,6 +1197,30 @@ class QArrayTest(parameterized.TestCase):
     invalid_scale = qarray.QArray(qvalue, jnp.ones((2, 1), jnp.int8))
     with self.assertRaisesRegex(ValueError, 'is not a valid type for scale'):
       qarray.validate_qarray(invalid_scale)
+
+  def test_validate_qarray_rejects_non_floating_scale_with_dequant_dtype(self):
+    qa = qarray.QArray(
+        jnp.ones((2, 2), jnp.int8),
+        jnp.ones((2, 1), jnp.int8),
+        dequant_dtype=jnp.bfloat16,
+    )
+    with self.assertRaisesRegex(ValueError, 'is not a valid type for scale'):
+      qarray.validate_qarray(qa)
+
+  @parameterized.parameters(
+      jnp.float8_e8m0fnu,
+      jnp.float8_e4m3fn,
+      jnp.float8_e5m2,
+  )
+  def test_validate_qarray_rejects_8bit_scale_without_dequant_dtype(
+      self, scale_dtype
+  ):
+    qa = qarray.QArray(
+        jnp.ones((2, 2), jnp.int8),
+        jnp.ones((2, 1), scale_dtype),
+    )
+    with self.assertRaisesRegex(ValueError, 'is not a valid dtype for QArray'):
+      qarray.validate_qarray(qa)
 
   def test_dequant_dtype_pytree_behavior(self):
     qv = jnp.ones((2, 4), jnp.int8)

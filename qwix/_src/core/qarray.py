@@ -271,8 +271,10 @@ def validate_qarray(array: QArray):
     )
   if array.qvalue.dtype.itemsize > 1 and array.qvalue.dtype != jnp.int16:
     raise ValueError(f'{array.qvalue.dtype} is not a valid type for qvalue.')
-  if not numerics.should_quantize(array.scale.dtype):
+  if not jnp.issubdtype(array.scale.dtype, jnp.floating):
     raise ValueError(f'{array.scale.dtype} is not a valid type for scale.')
+  if not numerics.should_quantize(array.dtype):
+    raise ValueError(f'{array.dtype} is not a valid dtype for QArray.')
   if array.zero_point is not None:
     if array.zero_point.ndim != array.qvalue.ndim:
       raise ValueError(
@@ -788,6 +790,17 @@ def quantize_api(
   return qarray
 
 
+def _result_type(*dtypes: jax.typing.DTypeLike) -> jnp.dtype:
+  """Returns jnp.result_type after upcasting 8-bit or smaller dtypes."""
+  upcasted = []
+  for dtype in dtypes:
+    dtype = jnp.dtype(dtype)
+    if jax.dtypes.itemsize_bits(dtype) <= 8:
+      dtype = jnp.int32 if 'int' in dtype.name else jnp.bfloat16
+    upcasted.append(dtype)
+  return jnp.result_type(*upcasted)
+
+
 def dequantize(array: QArray) -> jax.Array:
   """Dequantizes an array. The reverse of |quantize|.
 
@@ -799,7 +812,7 @@ def dequantize(array: QArray) -> jax.Array:
     `array.scale.dtype` when `dequant_dtype` is None).
   """
   validate_qarray(array)
-  compute_dtype = jnp.promote_types(array.dtype, array.scale.dtype)
+  compute_dtype = _result_type(array.dtype, array.scale.dtype)
   qvalue = numerics.convert_from(array.qvalue, array.qtype)
   qvalue = qvalue.astype(compute_dtype)
   if array.zero_point is not None:
@@ -927,12 +940,7 @@ def get_accumulator_and_result_type(
   # Result type should only depend on dequant_dtype and preferred_element_type.
   result_type = preferred_element_type
   if result_type is None:
-    # There's no dtype promotion path for fp8 or lower, and int4 or lower.
-    # We manually upcast them to bf16 or int32.
-    for i, t in enumerate(dequant_dtypes):
-      if t.itemsize <= 1:
-        dequant_dtypes[i] = jnp.int32 if 'int' in t.name else jnp.bfloat16
-    result_type = jnp.result_type(*dequant_dtypes)
+    result_type = _result_type(*dequant_dtypes)
 
   # Accumulator type should be the same as result type except for int x int.
   accumulator_type = result_type
