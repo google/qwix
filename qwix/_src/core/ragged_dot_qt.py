@@ -73,26 +73,30 @@ def ragged_dot_qt_bwd(
   lhs, rhs, group_sizes = residuals  # lhs [M, K], rhs [G, K, N], g [M, N]
   lhs_dtype, rhs_dtype = lhs.dtype, rhs.dtype
 
-  # dlhs = ragged_dot(g, rhs.swapaxes(1, 2))
-  # [M, K] = [M, N] @ [G, N, K]
-  # Transpose rhs as chlo.ragged_dot supports limited DimensionNumbers variants.
+  # dlhs = ragged_dot_general(g, rhs)
+  # [M, K] = [M, N] @ [G, K, N]
+  dlhs_dnums = jax.lax.RaggedDotDimensionNumbers(
+      dot_dimension_numbers=(((1,), (2,)), ((), ())),
+      lhs_ragged_dimensions=[0],
+      rhs_group_dimensions=[0],
+  )
   g_for_dlhs = g
-  rhs = rhs.swapaxes(1, 2)  # [G, N, K]
   if config.dlhs_grad_qtype:
     if isinstance(rhs, qarray.QArray):
       assert rhs.zero_point is None
       # Support channelwise only on non-group and non-contracting axes.
-      g_for_dlhs = g * rhs.scale.squeeze(axis=2)  # [M, N] * [1, N]
+      g_for_dlhs = g * rhs.scale.squeeze(axis=1)  # [M, N] * [1, N]
       rhs = rhs.qvalue
     g_how = qarray.HowToQuantize(
         qtype=config.dlhs_grad_qtype,
         channelwise_axes=[0],  # [M, N]
     )
     g_for_dlhs = qarray.quantize(g_for_dlhs, g_how)
-  dlhs = ragged_dot.ragged_dot(
+  dlhs = ragged_dot.ragged_dot_general(
       g_for_dlhs,
       rhs,
       group_sizes,
+      dimension_numbers=dlhs_dnums,
       precision=precision,
       preferred_element_type=preferred_element_type,
       group_offset=group_offset,
