@@ -494,6 +494,96 @@ class RaggedDotTest(parameterized.TestCase):
     mock_slow.assert_called_once()
     np.testing.assert_array_equal(actual, expected)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='bf16_uneven_with_empty_group',
+          scale_dtype=jnp.bfloat16,
+          rhs_scale_shape=(8, 1, 64),
+          lhs_shape=(128, 256),
+          group_sizes=(20, 0, 35, 13, 0, 30, 15, 15),
+          dnums=ragged_dot._BASIC_RAGGED_DOT_DIMENSION_NUMBERS,
+          expect_onehot=True,
+      ),
+      dict(
+          testcase_name='f32_group_only_trailing_zeros',
+          scale_dtype=jnp.float32,
+          rhs_scale_shape=(4, 1, 1),
+          lhs_shape=(64, 128),
+          group_sizes=(16, 0, 24, 0),
+          dnums=ragged_dot._BASIC_RAGGED_DOT_DIMENSION_NUMBERS,
+          expect_onehot=True,
+      ),
+      dict(
+          testcase_name='bf16_overflow_group_sizes',
+          scale_dtype=jnp.bfloat16,
+          rhs_scale_shape=(4, 1, 32),
+          lhs_shape=(64, 128),
+          group_sizes=(40, 50, 0, 20),
+          dnums=ragged_dot._BASIC_RAGGED_DOT_DIMENSION_NUMBERS,
+          expect_onehot=True,
+      ),
+      dict(
+          testcase_name='fallback_non_basic_dnums',
+          scale_dtype=jnp.bfloat16,
+          rhs_scale_shape=(4, 32, 1),
+          lhs_shape=(64, 128),
+          group_sizes=(16, 16, 16, 16),
+          dnums=jax.lax.RaggedDotDimensionNumbers(
+              dot_dimension_numbers=(((1,), (2,)), ((), ())),
+              lhs_ragged_dimensions=[0],
+              rhs_group_dimensions=[0],
+          ),
+          expect_onehot=False,
+      ),
+  )
+  def test_apply_group_channelwise_scale_onehot_parity(
+      self,
+      *,
+      scale_dtype: jax.typing.DTypeLike,
+      rhs_scale_shape: tuple[int, ...],
+      lhs_shape: tuple[int, ...],
+      group_sizes: tuple[int, ...],
+      dnums: jax.lax.RaggedDotDimensionNumbers,
+      expect_onehot: bool,
+  ):
+    rhs_scale = self._make_array(rhs_scale_shape).astype(scale_dtype)
+    gs = jnp.array(group_sizes, dtype=jnp.int32)
+
+    @jax.jit
+    def _ref(s, sizes):
+      return jax.lax.ragged_dot_general(
+          jnp.ones((lhs_shape[0], 1), s.dtype),
+          s,
+          sizes,
+          dnums,
+          precision=jax.lax.Precision.HIGHEST,
+      )
+
+    expected = _ref(rhs_scale, gs)
+
+    with mock.patch.object(
+        jax.lax,
+        'ragged_dot_general',
+        wraps=jax.lax.ragged_dot_general,
+    ) as mock_rdg:
+      actual = jax.jit(
+          lambda s, sizes: ragged_dot._apply_group_channelwise_scale(
+              s,
+              lhs_shape,
+              sizes,
+              dnums,
+              precision=jax.lax.Precision.HIGHEST,
+              group_offset=None,
+          )
+      )(rhs_scale, gs)
+
+    if expect_onehot:
+      mock_rdg.assert_not_called()
+    else:
+      mock_rdg.assert_called_once()
+    self.assertEqual(actual.dtype, expected.dtype)
+    np.testing.assert_array_equal(actual, expected)
+
 
 if __name__ == '__main__':
   absltest.main()

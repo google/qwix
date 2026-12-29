@@ -38,6 +38,29 @@ def _apply_group_channelwise_scale(
     group_offset: jax.Array | None,
 ) -> jax.Array:
   """Expands the group dimension of rhs_scale using a gather-like op."""
+  if (
+      group_offset is None
+      and dimension_numbers.dot_dimension_numbers == (((1,), (1,)), ((), ()))
+      and tuple(dimension_numbers.lhs_ragged_dimensions) == (0,)
+      and tuple(dimension_numbers.rhs_group_dimensions) == (0,)
+      and len(lhs_shape) == 2
+      and group_sizes.ndim == 1
+      and rhs_scale.ndim == 3
+      and rhs_scale.shape[1] == 1
+      and group_sizes.shape[0] == rhs_scale.shape[0]
+  ):
+    ends = jnp.cumsum(group_sizes)
+    starts = ends - group_sizes
+    rows = jnp.arange(lhs_shape[0], dtype=ends.dtype)[:, None]
+    onehot = ((rows >= starts[None]) & (rows < ends[None])).astype(
+        rhs_scale.dtype
+    )
+    return jnp.dot(
+        onehot,
+        rhs_scale.reshape(rhs_scale.shape[0], rhs_scale.shape[2]),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+
   (lhs_ca, _), _ = dimension_numbers.dot_dimension_numbers
 
   # Create a `jnp.ones` tensor with the same rank and layout as lhs_val,
