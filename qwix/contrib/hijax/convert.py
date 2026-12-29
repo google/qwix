@@ -207,7 +207,7 @@ class PermuteDims(hjx.HiPrim):
 
   def vjp_bwd_retval(self, res, g, /):
     inv_perm = tuple(np.argsort(self.axes))
-    return (jnp.permute_dims(g, inv_perm),)
+    return (jnp.permute_dims(g, inv_perm),)  # pyrefly: ignore[bad-argument-type]
 
 
 def permute_dims(qarray: hq.HiQArray, axes: tuple[int, ...]) -> hq.HiQArray:
