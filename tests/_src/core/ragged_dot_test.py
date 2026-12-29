@@ -494,6 +494,44 @@ class RaggedDotTest(parameterized.TestCase):
     mock_slow.assert_called_once()
     np.testing.assert_array_equal(actual, expected)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='e8m0',
+          scale_dtype=jnp.float8_e8m0fnu,
+          lhs_scale_val=0.5,
+          expected_val=2.0,
+      ),
+      dict(
+          testcase_name='e4m3',
+          scale_dtype=jnp.float8_e4m3fn,
+          lhs_scale_val=0.375,
+          expected_val=1.5,
+      ),
+  )
+  def test_narrow_scale_dtype(self, scale_dtype, lhs_scale_val, expected_val):
+    lhs = qarray.QArray(
+        qvalue=jnp.ones((4, 2), jnp.int8),
+        scale=jnp.full((4, 1), lhs_scale_val, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    rhs = qarray.QArray(
+        qvalue=jnp.ones((2, 2, 3), jnp.int8),
+        scale=jnp.full((2, 1, 3), 2.0, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    group_sizes = jnp.array([2, 2], jnp.int32)
+    out = ragged_dot.ragged_dot(lhs, rhs, group_sizes)
+    self.assertEqual(out.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(out, jnp.full((4, 3), expected_val))
+
+    out_slow = ragged_dot.ragged_dot(
+        jnp.ones((4, 2), jnp.bfloat16), rhs, group_sizes
+    )
+    self.assertEqual(out_slow.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(out_slow, jnp.full((4, 3), 4.0))
+
 
 if __name__ == '__main__':
   absltest.main()

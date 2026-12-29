@@ -557,6 +557,40 @@ class Mxfp4WeightDotTest(parameterized.TestCase):
         mxfp_dot.mxfp_dot_general(act, w, (((2, 1), (0, 1)), ((), ())))
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="e8m0",
+          scale_dtype=jnp.float8_e8m0fnu,
+          act_scale_val=0.5,
+          expected_val=32.0,
+      ),
+      dict(
+          testcase_name="e4m3",
+          scale_dtype=jnp.float8_e4m3fn,
+          act_scale_val=0.375,
+          expected_val=24.0,
+      ),
+  )
+  def test_narrow_act_scale_dtype(
+      self, scale_dtype, act_scale_val, expected_val
+  ):
+    act = qarray.QArray(
+        qvalue=jnp.ones((4, 32), jnp.float8_e4m3fn),
+        scale=jnp.full((4, 1), act_scale_val, scale_dtype),
+        qtype=jnp.float8_e4m3fn,
+        dequant_dtype=jnp.bfloat16,
+    )
+    w = qarray.QArray(
+        qvalue=jnp.ones((32, 4), jnp.float4_e2m1fn),
+        scale=jnp.full((1, 4), 2.0, jnp.float8_e8m0fnu),
+        qtype="mxfp4",
+        dequant_dtype=jnp.bfloat16,
+    )
+    out = mxfp_dot.mxfp_dot_general(act, w, (((1,), (0,)), ((), ())))
+    self.assertIsNotNone(out)
+    self.assertEqual(out.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(out, jnp.full((4, 4), expected_val))
+
 
 if __name__ == "__main__":
   absltest.main()

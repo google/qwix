@@ -132,7 +132,7 @@ def _fast_ragged_dot_general(
   """Quantized ragged_dot_general with a fast path."""
   if isinstance(lhs, qarray.QArray):
     lhs_val = lhs.qvalue
-    lhs_scale = lhs.scale
+    lhs_scale = qarray.cast_scale_for_compute(lhs)
     lhs_tiled_axes = qarray.get_tiled_axes(lhs)
   else:
     lhs_val = lhs
@@ -140,7 +140,7 @@ def _fast_ragged_dot_general(
     lhs_tiled_axes = {}
   if isinstance(rhs, qarray.QArray):
     rhs_val = rhs.qvalue
-    rhs_scale = rhs.scale
+    rhs_scale = qarray.cast_scale_for_compute(rhs)
     rhs_tiled_axes = qarray.get_tiled_axes(rhs)
   else:
     rhs_val = rhs

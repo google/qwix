@@ -219,6 +219,7 @@ def conv_general_qt_bwd(
   """Backward pass for conv_general_qt custom VJP."""
   del out_sharding  # we shouldn't use fwd pass out_sharding for bwd pass.
   lhs, rhs = res
+  lhs_dtype, rhs_dtype = lhs.dtype, rhs.dtype
 
   dnums = jax.lax.conv_dimension_numbers(
       lhs.shape, rhs.shape, dimension_numbers
@@ -262,7 +263,7 @@ def conv_general_qt_bwd(
     if isinstance(rhs, qarray.QArray):
       # Apply rhs.scale to dlhs_g.
       dlhs_g = conv_general.apply_scale_to_output(
-          dlhs_g, rhs.scale, dnums, for_lhs=False
+          dlhs_g, qarray.cast_scale_for_compute(rhs), dnums, for_lhs=False
       )
       rhs = rhs.qvalue
     how = conv_general.get_how_to_quantize(
@@ -326,7 +327,7 @@ def conv_general_qt_bwd(
       # Apply lhs.scale to drhs_g.
       drhs_g = conv_general.apply_scale_to_output(
           drhs_g,
-          lhs.scale,
+          qarray.cast_scale_for_compute(lhs),
           dnums,
           for_lhs=True,
           batch_group_count=batch_group_count,
@@ -354,7 +355,7 @@ def conv_general_qt_bwd(
       batch_group_count=feature_group_count,
   )
 
-  return dlhs, drhs
+  return dlhs.astype(lhs_dtype), drhs.astype(rhs_dtype)
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5, 6, 7, 8, 9, 10))

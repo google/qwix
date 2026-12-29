@@ -186,6 +186,72 @@ class RaggedDotQtTest(parameterized.TestCase):
     self.assertEqual(dlhs.dtype, jnp.bfloat16)
     self.assertEqual(drhs.dtype, jnp.bfloat16)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="e8m0",
+          scale_dtype=jnp.float8_e8m0fnu,
+          lhs_scale_val=0.5,
+          rhs_scale_val=2.0,
+          expected_dlhs=6.0,
+          expected_drhs=1.0,
+      ),
+      dict(
+          testcase_name="e4m3",
+          scale_dtype=jnp.float8_e4m3fn,
+          lhs_scale_val=0.375,
+          rhs_scale_val=1.5,
+          expected_dlhs=4.5,
+          expected_drhs=0.75,
+      ),
+  )
+  def test_bwd_narrow_scale_dtype(
+      self,
+      scale_dtype,
+      lhs_scale_val,
+      rhs_scale_val,
+      expected_dlhs,
+      expected_drhs,
+  ):
+    lhs = qarray.QArray(
+        qvalue=jnp.ones((4, 2), jnp.int8),
+        scale=jnp.full((4, 1), lhs_scale_val, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    rhs = qarray.QArray(
+        qvalue=jnp.ones((2, 2, 3), jnp.int8),
+        scale=jnp.full((1, 1, 3), rhs_scale_val, scale_dtype),
+        qtype=jnp.int8,
+        dequant_dtype=jnp.bfloat16,
+    )
+    group_sizes = jnp.array([2, 2], jnp.int32)
+    config = ragged_dot_qt.RaggedDotQtConfig(
+        lhs_qtype="int8",
+        rhs_qtype="int8",
+        dlhs_grad_qtype="int8",
+        drhs_grad_qtype="int8",
+    )
+    dlhs, drhs, _ = ragged_dot_qt.ragged_dot_qt_bwd(
+        config,
+        None,
+        None,
+        None,
+        (lhs, rhs, group_sizes),
+        jnp.ones((4, 3), jnp.bfloat16),
+    )
+    self.assertEqual(dlhs.dtype, jnp.bfloat16)
+    self.assertEqual(drhs.dtype, jnp.bfloat16)
+    self.assertTrue(
+        jnp.allclose(
+            dlhs, jnp.full((4, 2), expected_dlhs, jnp.bfloat16), rtol=1e-2
+        )
+    )
+    self.assertTrue(
+        jnp.allclose(
+            drhs, jnp.full((2, 2, 3), expected_drhs, jnp.bfloat16), rtol=1e-2
+        )
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

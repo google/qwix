@@ -163,7 +163,9 @@ def _mxfp4_weight_dot_general(
   _, out_dtype = qarray.get_accumulator_and_result_type(
       lhs, rhs, preferred_element_type=preferred_element_type
   )
-  act_scale = jnp.broadcast_to(act.scale, (*act_free, *(1,) * c)).reshape(m, 1)
+  act_scale = jnp.broadcast_to(
+      qarray.cast_scale_for_compute(act), (*act_free, *(1,) * c)
+  ).reshape(m, 1)
   w_scale = (
       jnp.broadcast_to(
           w.scale, (*w.shape[: c - 1], w.scale.shape[c - 1], *w_free)

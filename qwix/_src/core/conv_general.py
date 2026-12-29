@@ -171,7 +171,7 @@ def _fast_conv_general_dilated(
 
   if isinstance(lhs, qarray.QArray):
     lhs_value = lhs.qvalue
-    lhs_scale = lhs.scale
+    lhs_scale = qarray.cast_scale_for_compute(lhs)
     lhs_zero_point = lhs.zero_point
     if qarray.get_tiled_axes(lhs):
       raise ValueError(
@@ -186,7 +186,7 @@ def _fast_conv_general_dilated(
 
   if isinstance(rhs, qarray.QArray):
     rhs_value = rhs.qvalue
-    rhs_scale = rhs.scale
+    rhs_scale = qarray.cast_scale_for_compute(rhs)
     rhs_zero_point = rhs.zero_point
     if qarray.get_tiled_axes(rhs):
       raise ValueError(

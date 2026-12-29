@@ -204,7 +204,7 @@ def _fast_dot_general(
   """Dot general in optimized path by computing in quantized types first then dequantize."""
   if isinstance(lhs, qarray.QArray):
     lhs_value = lhs.qvalue
-    lhs_scale = lhs.scale
+    lhs_scale = qarray.cast_scale_for_compute(lhs)
     lhs_zero_point = lhs.zero_point
     lhs_tiled_axes = qarray.get_tiled_axes(lhs)
   else:
@@ -214,7 +214,7 @@ def _fast_dot_general(
     lhs_tiled_axes = {}
   if isinstance(rhs, qarray.QArray):
     rhs_value = rhs.qvalue
-    rhs_scale = rhs.scale
+    rhs_scale = qarray.cast_scale_for_compute(rhs)
     rhs_zero_point = rhs.zero_point
     rhs_tiled_axes = qarray.get_tiled_axes(rhs)
   else:
@@ -430,13 +430,19 @@ def _fold_scale_dot_general(
   if isinstance(lhs, qarray.QArray):
     assert lhs.zero_point is None and not isinstance(rhs, qarray.QArray)
     rhs = fold_scale_into(
-        rhs, lhs.scale, (*rhs_ca, *rhs_ba), (*lhs_ca, *lhs_ba)
+        rhs,
+        qarray.cast_scale_for_compute(lhs),
+        (*rhs_ca, *rhs_ba),
+        (*lhs_ca, *lhs_ba),
     )
     lhs = lhs.qvalue
   else:
     assert isinstance(rhs, qarray.QArray) and rhs.zero_point is None
     lhs = fold_scale_into(
-        lhs, rhs.scale, (*lhs_ca, *lhs_ba), (*rhs_ca, *rhs_ba)
+        lhs,
+        qarray.cast_scale_for_compute(rhs),
+        (*lhs_ca, *lhs_ba),
+        (*rhs_ca, *rhs_ba),
     )
     rhs = rhs.qvalue
   res = jax.lax.dot_general(
@@ -492,7 +498,7 @@ def loop_dot_general(
   """
   if isinstance(lhs, qarray.QArray):
     lhs_value = lhs.qvalue
-    lhs_scale = lhs.scale
+    lhs_scale = qarray.cast_scale_for_compute(lhs)
     assert lhs.zero_point is None
     lhs_tiled_axes = qarray.get_tiled_axes(lhs)
   else:
@@ -501,7 +507,7 @@ def loop_dot_general(
     lhs_tiled_axes = {}
   if isinstance(rhs, qarray.QArray):
     rhs_value = rhs.qvalue
-    rhs_scale = rhs.scale
+    rhs_scale = qarray.cast_scale_for_compute(rhs)
     assert rhs.zero_point is None
     rhs_tiled_axes = qarray.get_tiled_axes(rhs)
   else:
@@ -693,7 +699,10 @@ def _choose_dot_general_impl(
           and all(operand.scale.shape[axis] == 1 for axis in remaining_axes)
           # Avoid folding in f16: x * scale (e.g. softmax probabilities times
           # per-token V scales) can underflow into f16 subnormals.
-          and jnp.result_type(other_operand, operand.scale) != jnp.float16
+          and jnp.result_type(
+              other_operand, qarray.cast_scale_for_compute(operand)
+          )
+          != jnp.float16
       ):
         return _fold_scale_dot_general
       return _slow_dot_general
