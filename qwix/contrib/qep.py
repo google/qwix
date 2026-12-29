@@ -687,6 +687,8 @@ def _quantize_weight(
       ctx.how,
       blocksize=gptq_block_size,
       percdamp=gptq_damping_factor,
+      # weight_correct promotes the weight; keep the scale in the model dtype.
+      scale_dtype=ctx.weight.dtype,
   )[0]
   weight = ctx.restore_shape(weight)
   return ctx.abs_w.replace(array=weight)  # pyrefly: ignore[missing-attribute]
