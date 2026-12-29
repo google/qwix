@@ -105,6 +105,29 @@ class NumericsTest(absltest.TestCase):
     # round-half-to-even.
     self.assertAlmostEqual(jnp.mean(y), -0.5, delta=0.1)
 
+  def test_stochastic_rounding_synthetic_int(self):
+    key = jax.random.PRNGKey(0)
+    for qtype, expected_dtype in (
+        ("int2", jnp.int4),
+        ("int3", jnp.int4),
+        ("int5", jnp.int8),
+        ("int6", jnp.int8),
+        ("int7", jnp.int8),
+    ):
+      with self.subTest(qtype=qtype):
+        key, pos_key, neg_key = jax.random.split(key, 3)
+        x = jnp.full((10000,), 0.5)
+        noise_fn = functools.partial(stochastic_rounding.uniform_noise, pos_key)
+        y = numerics.convert_to(x, qtype, noise_fn=noise_fn)
+        self.assertEqual(y.dtype, expected_dtype)
+        self.assertAlmostEqual(jnp.mean(y), 0.5, delta=0.1)
+
+        x = jnp.full((10000,), -0.5)
+        noise_fn = functools.partial(stochastic_rounding.uniform_noise, neg_key)
+        y = numerics.convert_to(x, qtype, noise_fn=noise_fn)
+        self.assertEqual(y.dtype, expected_dtype)
+        self.assertAlmostEqual(jnp.mean(y), -0.5, delta=0.1)
+
   def test_nf4(self):
     self._assert_equal(
         numerics.convert_to(jnp.array([-1.0, -0.5, 0.0, 0.8, 1.0]), "nf4"),
