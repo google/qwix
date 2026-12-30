@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -185,6 +187,88 @@ class RaggedDotQtTest(parameterized.TestCase):
     dlhs, drhs = jax.grad(lambda l, r: fn(l, r).sum(), argnums=(0, 1))(lhs, rhs)
     self.assertEqual(dlhs.dtype, jnp.bfloat16)
     self.assertEqual(drhs.dtype, jnp.bfloat16)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fp8_bwd",
+          qtype=jnp.float8_e4m3fn,
+          dlhs_grad_qtype=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="fp8_unquantized_grad",
+          qtype=jnp.float8_e4m3fn,
+          dlhs_grad_qtype=None,
+      ),
+      dict(
+          testcase_name="int8_bwd",
+          qtype=jnp.int8,
+          dlhs_grad_qtype=jnp.int8,
+      ),
+  )
+  def test_dlhs_contracts_rhs_without_transpose(self, qtype, dlhs_grad_qtype):
+    lhs = jax.random.normal(jax.random.key(0), (256, 64), jnp.bfloat16)
+    rhs = jax.random.normal(jax.random.key(1), (8, 64, 128), jnp.bfloat16)
+    g = jax.random.normal(jax.random.key(2), (256, 128), jnp.bfloat16)
+    group_sizes = jnp.array([10, 0, 20, 30, 40, 50, 60, 46], jnp.int32)
+    config = ragged_dot_qt.RaggedDotQtConfig(
+        lhs_qtype=qtype,
+        rhs_qtype=qtype,
+        dlhs_grad_qtype=dlhs_grad_qtype,
+        drhs_grad_qtype=dlhs_grad_qtype,
+    )
+
+    _, residuals = ragged_dot_qt.ragged_dot_qt_fwd(
+        lhs, rhs, group_sizes, config
+    )
+    with mock.patch.object(
+        ragged_dot_qt.ragged_dot,
+        "ragged_dot_general",
+        wraps=ragged_dot_qt.ragged_dot.ragged_dot_general,
+    ) as mock_rdg:
+      dlhs, _, _ = jax.jit(ragged_dot_qt.ragged_dot_qt_bwd, static_argnums=0)(
+          config, None, None, None, residuals, g
+      )
+
+    # First ragged_dot_general call in ragged_dot_qt_bwd computes dlhs directly
+    # against the untransposed [G, K, N] rhs residual.
+    dlhs_call = mock_rdg.call_args_list[0]
+    self.assertEqual(dlhs_call.args[1].shape, (8, 64, 128))
+    self.assertEqual(
+        dlhs_call.kwargs["dimension_numbers"],
+        jax.lax.RaggedDotDimensionNumbers(
+            dot_dimension_numbers=(((1,), (2,)), ((), ())),
+            lhs_ragged_dimensions=[0],
+            rhs_group_dimensions=[0],
+        ),
+    )
+
+    # Verify numerical parity against explicit rhs.swapaxes(1, 2).
+    @jax.jit
+    def _ref_dlhs(qrhs_in, g_in):
+      rhs_t = qrhs_in.swapaxes(1, 2)
+      g_ref = g_in
+      if dlhs_grad_qtype:
+        g_ref = g_in * rhs_t.scale.squeeze(axis=2)
+        rhs_t = rhs_t.qvalue
+        g_ref = qarray.quantize(
+            g_ref,
+            qarray.HowToQuantize(qtype=dlhs_grad_qtype, channelwise_axes=[0]),
+        )
+      return ragged_dot_qt.ragged_dot.ragged_dot(
+          g_ref, rhs_t, group_sizes
+      ).astype(lhs.dtype)
+
+    _, qrhs, _ = residuals
+    dlhs_ref = _ref_dlhs(qrhs, g)
+    self.assertEqual(dlhs.dtype, dlhs_ref.dtype)
+    self.assertEqual(dlhs.shape, dlhs_ref.shape)
+    self.assertTrue(
+        bool(jnp.array_equal(dlhs, dlhs_ref)),
+        msg=(
+            "dlhs mismatch vs swapped ref:"
+            f" mae={float(_mae(dlhs.astype(jnp.float32), dlhs_ref.astype(jnp.float32)))}"
+        ),
+    )
 
 
 if __name__ == "__main__":
