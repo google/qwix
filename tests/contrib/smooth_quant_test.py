@@ -18,7 +18,9 @@ from flax import nnx
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
+import numpy as np
 from qwix._src import model as qwix_model
+from qwix._src import qconfig
 from qwix._src.providers import ptq
 from qwix._src.utils import flax_util
 from qwix.contrib import smooth_quant as sq
@@ -391,6 +393,188 @@ class SqTest(parameterized.TestCase):
     self.assertEqual(sq_model.apply(sq_vars, x, new_option='x').shape, (2, 8))
     with self.assertRaisesRegex(NotImplementedError, 'reduction_order'):
       sq_model.apply(sq_vars, x, reduction_order='linear')
+
+  def test_multi_batch_varying_scale_no_jensens_inflation(self):
+    """inv_sq_scale must be exact reciprocal of averaged sq_scale across batches."""
+
+    class Model(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        return nn.Dense(16, use_bias=False, name='d1')(x)
+
+    model = Model()
+    x_small = jax.random.normal(jax.random.key(0), (4, 16))
+    x_large = jax.random.normal(jax.random.key(1), (4, 16)) * 100.0
+    variables = model.init(jax.random.key(2), x_small)
+
+    rules = [sq.SqRule(module_path='d1', weight_qtype=jnp.int8, act_qtype=jnp.int8)]
+    cal_model = qwix_model.quantize_model(model, sq.SqCalibrationProvider(rules))
+    for xb in (x_small, x_large):
+      _, new_v = cal_model.apply(variables, xb, mutable='quant_stats')
+      variables.update(new_v)
+
+    # Calibration stats should not average inv_sq_scale independently.
+    self.assertNotIn(
+        'sum_of_inv_sq_scale', variables['quant_stats']['d1']['kernel_sq']
+    )
+
+    ptq_model = qwix_model.quantize_model(model, ptq.PtqProvider(rules))
+    abs_v = jax.eval_shape(ptq_model.init, jax.random.key(3), x_small)
+    sq_params = sq.quantize_params(
+        variables['params'], abs_v['params'], variables['quant_stats']
+    )
+
+    fp_y = model.apply(variables, x_small)
+    sq_y = qwix_model.quantize_model(
+        model, sq.SqInferenceProvider(rules)
+    ).apply({'params': sq_params}, x_small)
+    rel_err = float(jnp.linalg.norm(sq_y - fp_y) / jnp.linalg.norm(fp_y))
+    self.assertLess(rel_err, 0.05)
+
+  def test_inference_applies_act_qtype(self):
+    """SqInferenceProvider quantizes scaled activations when act_qtype is set."""
+
+    class Model(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        return nn.Dense(16, use_bias=False, name='d1')(x)
+
+    model = Model()
+    x = jax.random.normal(jax.random.key(0), (4, 16))
+    variables = model.init(jax.random.key(1), x)
+
+    cal_rules = [
+        sq.SqRule(module_path='d1', weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    ]
+    cal_model = qwix_model.quantize_model(
+        model, sq.SqCalibrationProvider(cal_rules)
+    )
+    _, new_v = cal_model.apply(variables, x, mutable='quant_stats')
+    variables.update(new_v)
+
+    ptq_model = qwix_model.quantize_model(model, ptq.PtqProvider(cal_rules))
+    abs_v = jax.eval_shape(ptq_model.init, jax.random.key(2), x)
+    sq_params = sq.quantize_params(
+        variables['params'], abs_v['params'], variables['quant_stats']
+    )
+
+    y_int4_act = qwix_model.quantize_model(
+        model,
+        sq.SqInferenceProvider([
+            sq.SqRule(
+                module_path='d1', weight_qtype=jnp.int8, act_qtype=jnp.int4
+            )
+        ]),
+    ).apply({'params': sq_params}, x)
+    y_none_act = qwix_model.quantize_model(
+        model,
+        sq.SqInferenceProvider([
+            sq.SqRule(module_path='d1', weight_qtype=jnp.int8, act_qtype=None)
+        ]),
+    ).apply({'params': sq_params}, x)
+    self.assertGreater(float(jnp.max(jnp.abs(y_int4_act - y_none_act))), 1e-3)
+
+  def test_mixed_sq_and_ptq_model(self):
+    """SqInferenceProvider handles WithAux weights from non-SQ PTQ layers."""
+
+    class TwoDense(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        x = nn.Dense(16, use_bias=False, name='d1')(x)
+        x = nn.Dense(8, use_bias=False, name='d2')(x)
+        return x
+
+    model = TwoDense()
+    x = jax.random.normal(jax.random.key(0), (4, 16))
+    variables = model.init(jax.random.key(1), x)
+    rules = [
+        sq.SqRule(module_path='d1', weight_qtype=jnp.int8, act_qtype=jnp.int8),
+        qconfig.QuantizationRule(module_path='d2', weight_qtype=jnp.int8),
+    ]
+    cal_model = qwix_model.quantize_model(model, sq.SqCalibrationProvider(rules))
+    _, new_v = cal_model.apply(variables, x, mutable='quant_stats')
+    variables.update(new_v)
+
+    ptq_model = qwix_model.quantize_model(model, ptq.PtqProvider(rules))
+    abs_v = jax.eval_shape(ptq_model.init, jax.random.key(2), x)
+    sq_params = sq.quantize_params(
+        variables['params'], abs_v['params'], variables['quant_stats']
+    )
+    self.assertIsInstance(sq_params['d1']['kernel'], sq.WithSqScale)
+    self.assertNotIsInstance(sq_params['d2']['kernel'], sq.WithSqScale)
+
+    fp_y = model.apply(variables, x)
+    sq_y = qwix_model.quantize_model(
+        model, sq.SqInferenceProvider(rules)
+    ).apply({'params': sq_params}, x)
+    self.assertEqual(sq_y.shape, fp_y.shape)
+    rel_err = float(jnp.linalg.norm(sq_y - fp_y) / jnp.linalg.norm(fp_y))
+    self.assertLess(rel_err, 0.05)
+
+  def test_non_last_lhs_contracting_axis(self):
+    """SqInferenceProvider scales the actual lhs contracting axis, not -1."""
+
+    class TransposedLhsModel(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        # x has shape (in_features=16, batch=4), contracting axis 0 != -1.
+        w = self.param('kernel', nn.initializers.lecun_normal(), (16, 8))
+        return jax.lax.dot_general(x, w, (((0,), (0,)), ((), ())))
+
+    model = TransposedLhsModel()
+    x = jax.random.normal(jax.random.key(0), (16, 4))
+    variables = model.init(jax.random.key(1), x)
+    rules = [sq.SqRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)]
+    cal_model = qwix_model.quantize_model(model, sq.SqCalibrationProvider(rules))
+    _, new_v = cal_model.apply(variables, x, mutable='quant_stats')
+    variables.update(new_v)
+
+    ptq_model = qwix_model.quantize_model(model, ptq.PtqProvider(rules))
+    abs_v = jax.eval_shape(ptq_model.init, jax.random.key(2), x)
+    sq_params = sq.quantize_params(
+        variables['params'], abs_v['params'], variables['quant_stats']
+    )
+    fp_y = model.apply(variables, x)
+    sq_y = qwix_model.quantize_model(
+        model, sq.SqInferenceProvider(rules)
+    ).apply({'params': sq_params}, x)
+    self.assertEqual(sq_y.shape, fp_y.shape)
+    np.testing.assert_allclose(sq_y, fp_y, rtol=0.05, atol=0.05)
+
+  def test_einsum_model_linen(self):
+    """SqInferenceProvider applies inv_sq_scale and act_qtype for einsum."""
+
+    class EinsumModel(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        return nn.Einsum(shape=(x.shape[-1], 16), einsum_str='bi,io->bo')(x)
+
+    model = EinsumModel()
+    x = jax.random.normal(jax.random.key(0), (4, 32))
+    scale = jnp.ones(32).at[0].set(50.0)
+    x = x * scale
+    variables = model.init(jax.random.key(1), x)
+    rules = [sq.SqRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)]
+    cal_model = qwix_model.quantize_model(model, sq.SqCalibrationProvider(rules))
+    _, new_v = cal_model.apply(variables, x, mutable='quant_stats')
+    variables.update(new_v)
+
+    ptq_model = qwix_model.quantize_model(model, ptq.PtqProvider(rules))
+    abs_v = jax.eval_shape(ptq_model.init, jax.random.key(2), x)
+    sq_params = sq.quantize_params(
+        variables['params'], abs_v['params'], variables['quant_stats']
+    )
+    fp_y = model.apply(variables, x)
+    sq_y = qwix_model.quantize_model(
+        model, sq.SqInferenceProvider(rules)
+    ).apply({'params': sq_params}, x)
+    rel_err = float(jnp.linalg.norm(sq_y - fp_y) / jnp.linalg.norm(fp_y))
+    self.assertLess(rel_err, 0.05)
 
 
 if __name__ == '__main__':

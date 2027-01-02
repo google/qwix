@@ -19,6 +19,7 @@ ICML Link: https://icml.cc/virtual/2023/poster/25228
 GitHub Link: https://github.com/mit-han-lab/smoothquant
 """
 
+from collections.abc import Sequence
 import dataclasses
 from typing import Any
 
@@ -29,7 +30,7 @@ import jax
 import jax.numpy as jnp
 from qwix._src import averaging
 from qwix._src import qconfig
-from qwix._src.core import dot_general
+from qwix._src.core import einsum_info
 from qwix._src.core import qarray
 from qwix._src.providers import boxed_param
 from qwix._src.providers import ptq
@@ -150,11 +151,13 @@ class SqCalibrationProvider(calibration.SinglePassCalibrationProvider):
         f" {weight_scale.shape}"
     )
 
-    # Compute the SQ scales and their inverses
+    # Compute the SQ scales. Only sq_scale is averaged across calibration
+    # batches; inv_sq_scale is derived once from the averaged sq_scale in
+    # quantize_params so E[s] * (1 / E[s]) == 1 (avoiding Jensen's inequality).
     sq_scales = compute_scales_ratio(
         act_scale, weight_scale, alpha=alpha
     ).reshape(-1)
-    return {"sq_scale": sq_scales, "inv_sq_scale": 1 / sq_scales}
+    return {"sq_scale": sq_scales}
 
   def get_stats_suffix(self) -> str:
     return "_sq"
@@ -231,7 +234,7 @@ def quantize_params(
     # Store SQ scales separately for per-channel compensation during inference.
     quantized_params[path] = WithSqScale(
         array=restore_shape(w_q),
-        inv_sq_scale=calibration_stats["inv_sq_scale"],
+        inv_sq_scale=1.0 / sq_scales,
         contracting_axis=contracting_axis,
         how=abs_w.how,
     )
@@ -253,14 +256,26 @@ class SqInferenceProvider(ptq.PtqProvider):
   """Inference provider for SQ."""
 
   def _apply_sq_scale(
-      self, lhs: jax.Array, inv_sq_scale: jax.Array
+      self,
+      lhs: jax.Array,
+      inv_sq_scale: jax.Array,
+      contracting_axes: Sequence[int] = (-1,),
   ) -> jax.Array:
-    """Applies per-channel SQ scale compensation."""
+    """Applies per-channel SQ scale compensation along lhs contracting axes."""
     if isinstance(lhs, qarray.QArray):
       raise NotImplementedError("LHS inputs to SQ should not be pre-quantized.")
-    else:
-      lhs_dq = lhs
-    return lhs_dq * inv_sq_scale
+    ca = tuple(a % lhs.ndim for a in contracting_axes)
+    if len(ca) != len(set(ca)):
+      raise ValueError(f"Duplicate contracting axes: {contracting_axes}")
+    scale = inv_sq_scale.reshape([lhs.shape[a] for a in ca])
+    order = sorted(range(len(ca)), key=lambda i: ca[i])
+    if order != list(range(len(ca))):
+      scale = jnp.transpose(scale, order)
+    ca_set = set(ca)
+    scale_shape = [
+        lhs.shape[a] if a in ca_set else 1 for a in range(lhs.ndim)
+    ]
+    return (lhs * scale.reshape(scale_shape)).astype(lhs.dtype)
 
   def dot_general(
       self,
@@ -273,20 +288,49 @@ class SqInferenceProvider(ptq.PtqProvider):
       out_sharding: jax.sharding.NamedSharding | None = None,
       **kwargs: Any,
   ) -> jax.Array:
-    if isinstance(rhs, (WithSqScale, boxed_param.WithAux, qarray.QArray)):
-      qconfig.check_unsupported_options("SmoothQuant dot_general", kwargs)
-      kwargs = {}  # Ignored when quantizing.
-    # Handle SQ-quantized weights with per-channel scale compensation.
+    # Handle SQ-quantized weights with per-channel scale compensation on lhs,
+    # then delegate to PtqProvider so act_qtype quantization and mixed PTQ
+    # WithAux weights are handled consistently.
     if isinstance(rhs, WithSqScale):
-      lhs = self._apply_sq_scale(lhs, rhs.inv_sq_scale)
-      rhs = rhs.array  # pyrefly: ignore[bad-assignment]
+      (lhs_ca, _), _ = dimension_numbers
+      lhs = self._apply_sq_scale(lhs, rhs.inv_sq_scale, lhs_ca)
 
-    return dot_general.dot_general(
+    return super().dot_general(
         lhs,
-        rhs,  # pyrefly: ignore[bad-argument-type]
+        rhs,
         dimension_numbers,
         precision=precision,
         preferred_element_type=preferred_element_type,
+        out_sharding=out_sharding,
+        **kwargs,
+    )
+
+  def einsum(
+      self,
+      einsum_str: str,
+      *operands: Any,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      _dot_general: Any = jax.lax.dot_general,
+      out_sharding=None,
+      **kwargs: Any,
+  ) -> jax.Array:
+    if len(operands) == 2:
+      lhs, rhs = operands
+      if isinstance(rhs, WithSqScale):
+        info = einsum_info.EinsumInfo.parse(
+            einsum_str, ndims=(lhs.ndim, rhs.ndim)
+        )
+        (lhs_ca, _), _ = info.dimension_numbers
+        lhs = self._apply_sq_scale(lhs, rhs.inv_sq_scale, lhs_ca)
+        operands = (lhs, rhs)
+
+    return super().einsum(
+        einsum_str,
+        *operands,  # pyrefly: ignore[bad-argument-type]
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+        _dot_general=_dot_general,
         out_sharding=out_sharding,
         **kwargs,
     )
@@ -295,4 +339,5 @@ class SqInferenceProvider(ptq.PtqProvider):
     """Used for interception."""
     return super().get_intercept_map() | {
         "jax.lax.dot_general": self.dot_general,
+        "jax.numpy.einsum": self.einsum,
     }
