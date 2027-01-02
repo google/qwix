@@ -151,11 +151,24 @@ def quantize_weight(
       # Find the quantization parameters for the current group of weights.
       # This is done once every `groupsize` columns.
       if (i1 + i) % groupsize == 0:
-        scale, zero_point = find_params(
-            W[:, (i1 + i) : (i1 + i + groupsize)], how
-        )
+        end = i1 + i + groupsize
+        if i == 0:
+          group_w = W[:, i1:end]
+        elif end <= i2:
+          group_w = W1[:, i : i + groupsize]
+        else:
+          group_w = jnp.concatenate(
+              [
+                  W1[:, i:],
+                  W[:, i2:end] - Err1[:, :i] @ Hinv[i1 : i1 + i, i2:end],
+              ],
+              axis=1,
+          )
+        scale, zero_point = find_params(group_w, how)
         scales.append(scale.squeeze(1))
-        zero_points.append(zero_point and zero_point.squeeze(1))
+        zero_points.append(
+            None if zero_point is None else zero_point.squeeze(1)
+        )
 
       # Quantize the current column `w` and get the dequantized value `dq`.
       q, dq = quantize(w, how.qtype, scales[-1], zero_points[-1])
@@ -181,7 +194,7 @@ def quantize_weight(
   # Stack the scales and zero points along the column axis.
   scale = jnp.stack(scales, axis=1)
   zero_point = None
-  if None not in zero_points:
+  if zero_points and all(zp is not None for zp in zero_points):
     zero_point = jnp.stack(zero_points, axis=1)
   return qarray.QArray(Q[...], scale, zero_point), Losses[...]
 
