@@ -108,6 +108,137 @@ class GptqCoreTest(parameterized.TestCase):
     self.assertEqual(w_gptq.qvalue.shape, (256, 453))
     self.assertEqual(w_gptq.scale.shape, (256, 1))
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="channelwise_minmax_int4_jit",
+          qtype=jnp.int4,
+          channelwise_axes=[0],
+          tiled_axes={1: 16},
+          calibration_method="minmax",
+          use_jit=True,
+      ),
+      dict(
+          testcase_name="channelwise_minmax_int8_eager",
+          qtype=jnp.int8,
+          channelwise_axes=[0],
+          tiled_axes={1: 16},
+          calibration_method="minmax",
+          use_jit=False,
+      ),
+      dict(
+          testcase_name="per_tensor_minmax_int8_jit",
+          qtype=jnp.int8,
+          channelwise_axes=[],
+          tiled_axes={1: 16},
+          calibration_method="minmax",
+          use_jit=True,
+      ),
+      dict(
+          testcase_name="per_tensor_zero_zp_int4_eager",
+          qtype=jnp.int4,
+          channelwise_axes=[],
+          tiled_axes={},
+          calibration_method="fixed,-8,7",
+          use_jit=False,
+      ),
+      dict(
+          testcase_name="per_tensor_zero_zp_int4_jit",
+          qtype=jnp.int4,
+          channelwise_axes=[],
+          tiled_axes={},
+          calibration_method="fixed,-8,7",
+          use_jit=True,
+      ),
+  )
+  def test_quantize_weight_asymmetric(
+      self, qtype, channelwise_axes, tiled_axes, calibration_method, use_jit
+  ):
+    w = jax.random.uniform(
+        jax.random.key(0), (16, 64), minval=0.5, maxval=2.5, dtype=jnp.float32
+    )
+    x = jax.random.t(jax.random.key(1), 5, (64, 256), jnp.float32)
+    h = gptq_core.compute_hessian(x)
+    how = qarray.HowToQuantize(
+        qtype=qtype,
+        channelwise_axes=channelwise_axes,
+        tiled_axes=tiled_axes,
+        calibration_method=calibration_method,
+    )
+    fn = functools.partial(gptq_core.quantize_weight, how=how, blocksize=32)
+    if use_jit:
+      fn = jax.jit(fn)
+    w_gptq, losses = fn(w, h)
+    w_rtn = qarray.quantize(w, how)
+
+    self.assertIsNotNone(w_gptq.zero_point)
+    if calibration_method == "fixed,-8,7":
+      self.assertTrue(jnp.all(w_gptq.zero_point == 0))
+    self.assertEqual(
+        jax.tree.map(lambda a: (a.shape, a.dtype), w_gptq),
+        jax.tree.map(lambda a: (a.shape, a.dtype), w_rtn),
+    )
+    self.assertEqual(losses.shape, w.shape)
+    self.assertLess(
+        rel_rmse(qarray.dequantize(w_gptq) @ x, w @ x),
+        rel_rmse(qarray.dequantize(w_rtn) @ x, w @ x),
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="divisible_sym_int4",
+          groupsize=16,
+          blocksize=64,
+          calibration_method="absmax",
+      ),
+      dict(
+          testcase_name="straddling_sym_int4",
+          groupsize=16,
+          blocksize=24,
+          calibration_method="absmax",
+      ),
+      dict(
+          testcase_name="straddling_asym_int4",
+          groupsize=16,
+          blocksize=24,
+          calibration_method="minmax",
+      ),
+  )
+  def test_quantize_weight_groupsize_blocksize_invariance(
+      self, groupsize, blocksize, calibration_method
+  ):
+    rows, cols = 16, 64
+    base = jax.random.normal(jax.random.key(42), (1, 256))
+    noise = 0.05 * jax.random.normal(jax.random.key(43), (cols, 256))
+    x = jnp.repeat(base, cols, axis=0) + noise
+    h = gptq_core.compute_hessian(x)
+    w = jax.random.normal(jax.random.key(44), (rows, cols), dtype=jnp.float32)
+    how = qarray.HowToQuantize(
+        qtype=jnp.int4,
+        channelwise_axes=[0],
+        tiled_axes={1: groupsize},
+        calibration_method=calibration_method,
+    )
+
+    q_ref, _ = jax.jit(
+        functools.partial(
+            gptq_core.quantize_weight, how=how, blocksize=groupsize
+        )
+    )(w, h)
+    q_bs, _ = jax.jit(
+        functools.partial(
+            gptq_core.quantize_weight, how=how, blocksize=blocksize
+        )
+    )(w, h)
+
+    self.assertTrue(jnp.allclose(q_bs.scale, q_ref.scale, atol=1e-5, rtol=1e-5))
+    if q_ref.zero_point is not None:
+      self.assertIsNotNone(q_bs.zero_point)
+      self.assertTrue(jnp.array_equal(q_bs.zero_point, q_ref.zero_point))
+    self.assertLess(
+        rel_rmse(qarray.dequantize(q_bs) @ x, qarray.dequantize(q_ref) @ x),
+        1e-4,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
